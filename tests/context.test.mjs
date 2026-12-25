@@ -3,6 +3,7 @@ import assert from "node:assert/strict"
 import { MAX_BYTES, MAX_ITEMS, checkThread, readContext, selectContext, visibleText } from "../lib/context.ts"
 import { rpcError } from "../lib/stdio.ts"
 import { childEnvironment } from "../lib/profile.ts"
+import { isSupported, providerIds } from "../lib/shared.ts"
 
 const threadId = "thr_example"
 const thread = { id: threadId, providerId: "codex", deletedAt: null, archivedAt: null }
@@ -47,9 +48,49 @@ test("bound text by byte and item count, retaining newest messages", () => {
   assert.equal(selectContext(rows.map((_, n) => row(n + 1)), threadId).length, MAX_ITEMS)
 })
 
-test("reject other providers, other thread ids, archived and deleted threads", () => {
-  for (const props of [{ providerId: "claude-code" }, { id: "thr_other" }, { deletedAt: 4 }, { archivedAt: 1 }]) {
-    assert.throws(() => checkThread({ ...thread, ...props }, threadId), { code: "thread" })
+test("only the three exact BB provider ids are supported", () => {
+  assert.deepEqual(providerIds, ["codex", "claude-code", "acp-antigravity"])
+  for (const id of providerIds) assert.ok(isSupported(id))
+  for (const id of ["acp-opencode", "acp-grok", "acp-cursor", "gemini", "antigravity", "Codex", "toString", "", null, undefined]) {
+    assert.equal(isSupported(id), false, String(id))
+  }
+})
+
+test("a chat must match the provider the call started on, even when both are supported", () => {
+  for (const expected of providerIds) {
+    for (const providerId of [...providerIds, "acp-opencode"]) {
+      const check = () => checkThread({ ...thread, providerId }, threadId, expected)
+      if (providerId === expected) assert.doesNotThrow(check)
+      else assert.throws(check, { code: "thread" }, expected + " / " + providerId)
+    }
+    for (const props of [{ id: "thr_other" }, { deletedAt: 4 }, { archivedAt: 1 }]) {
+      assert.throws(() => checkThread({ ...thread, providerId: expected, ...props }, threadId, expected), { code: "thread" })
+    }
+  }
+})
+
+test("a mismatched chat is refused before its timeline is read", async () => {
+  let reads = 0
+  const threads = { get: async () => ({ ...thread, providerId: "claude-code" }), timeline: async () => { reads++ } }
+  await assert.rejects(() => readContext(threads, threadId, "codex"), { code: "thread" })
+  assert.equal(reads, 0)
+})
+
+test("Claude Code and Antigravity share visible messages, never subagent output or tool rows", async () => {
+  for (const providerId of ["claude-code", "acp-antigravity"]) {
+    const result = await readContext({
+      get: async () => ({ ...thread, providerId }),
+      timeline: async () => ({ maxSeq: 9, rows: [
+        row(1), row(8, { kind: "turn", children: [
+          row(2, { role: "assistant", text: "Reading the plan." }),
+          row(5, { kind: "work", workKind: "delegation", output: "private", childRows: [
+            row(3, { role: "assistant", text: "A subagent reply" }),
+          ] }),
+          row(6, { kind: "system", text: "Thinking" }),
+        ] }), row(9, { role: "assistant", text: "The plan is ready." }),
+      ] }),
+    }, threadId, providerId)
+    assert.deepEqual(result.items.map(item => item.text), ["Question 1", "Reading the plan.", "The plan is ready."])
   }
 })
 
@@ -61,7 +102,7 @@ test("honour a BB context boundary and keep tool rows deferred", async () => {
       assert.equal(options.includeNestedRows, true)
       return { rows: [row(1), row(2)], maxSeq: 5, contextBoundarySeq: 2 }
     },
-  }, threadId)
+  }, threadId, "codex")
   assert.deepEqual(result, { items: [{ seq: 2, role: "user", text: "Question 2" }], cursor: 5 })
 })
 
@@ -115,7 +156,7 @@ test("read a size-limited older page once and keep the first page's live cursor"
         olderCursor: { anchorId: "r2", anchorSeq: 2 }, returnedSegmentCount: 1,
       } }
     },
-  }, threadId)
+  }, threadId, "codex")
   assert.equal(result.cursor, 10)
   assert.deepEqual(result.items.map(item => item.seq), [1, 2])
   assert.equal(pages.length, 2)

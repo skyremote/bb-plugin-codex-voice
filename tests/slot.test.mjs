@@ -54,7 +54,7 @@ const context = { projectId: "proj_test", threadId }
 function mount(t, { providerId = "codex", picker = providerId, text = "", delivery = "sent", partial = false,
   extra = [], agent = {}, fresh = false, composer = {}, target = registration } = {}) {
   let end = () => {}
-  const deliveries = [], summaries = [], cancelled = []
+  const deliveries = [], summaries = [], cancelled = [], begins = []
   const slot = renderSlot(target, {}, {
     context: fresh ? { ...context, threadId: null } : context,
     sdk: { threads: { send: async payload => {
@@ -64,7 +64,7 @@ function mount(t, { providerId = "codex", picker = providerId, text = "", delive
     threads: { [threadId]: { status: "ready", thread: { id: threadId, providerId } } },
     composer: { text, isRunning: !fresh, selection: { providerId: picker }, layout: "compact", ...composer },
     rpc: {
-      begin: () => ({}),
+      begin: payload => { begins.push(payload); return {} },
       summaryStart: payload => { summaries.push(payload); return { status: "running" } },
       summaryRead: () => ({ status: "ready", text: "A list review was requested." }),
       summaryCancel: payload => { cancelled.push(payload); return null },
@@ -81,7 +81,7 @@ function mount(t, { providerId = "codex", picker = providerId, text = "", delive
     },
   })
   t.after(() => slot.lifecycle.unmount())
-  return Object.assign(slot, { deliveries, summaries, cancelled })
+  return Object.assign(slot, { deliveries, summaries, cancelled, begins })
 }
 
 test("only public SDK imports and test dependencies", async () => {
@@ -92,11 +92,24 @@ test("only public SDK imports and test dependencies", async () => {
   assert.deepEqual(result.privateDependencies, [])
 })
 
-test("hide when the provider or current picker is not Codex", t => {
-  for (const options of [{ providerId: "claude-code" }, { picker: "acp-cursor" },
-    { fresh: true, picker: "claude-code" }, { fresh: true, picker: null }]) {
+// A component that hands the test its own composer, for changing the pickers.
+function withComposer() {
+  const held = {}
+  const target = { ...registration, component: () => {
+    held.composer = useComposer()
+    return createElement(registration.component)
+  } }
+  return { held, target, pick: selection => act(async () => { await held.composer.setSelection(selection) }) }
+}
+
+test("hide for unsupported providers and when the picker does not match the chat", t => {
+  for (const options of [{ providerId: "acp-opencode" }, { providerId: "acp-grok", picker: undefined },
+    { providerId: "acp-opencode", picker: "codex" }, { picker: "acp-cursor" },
+    { providerId: "codex", picker: "claude-code" }, { providerId: "claude-code", picker: "acp-antigravity" },
+    { providerId: "acp-antigravity", picker: "codex" },
+    { fresh: true, picker: "acp-opencode" }, { fresh: true, picker: null }]) {
     const slot = mount(t, options)
-    assert.equal(slot.queryByRole("button"), null)
+    assert.equal(slot.queryAllByRole("button").length, 0)
   }
 })
 
@@ -131,7 +144,7 @@ test("keep an unsent draft and release the stream when the composer scope change
   assert.equal(composer.submits.length, 0)
   await slot.behavior.setComposerScope({ kind: "thread", threadId: "thr_another", projectId: "proj_test", environmentId: null })
   assert.equal(track.readyState, "ended")
-  assert.equal(slot.queryByRole("button"), null)
+  assert.equal(slot.queryAllByRole("button").length, 0)
 })
 
 test("the editable request is independent of the BB draft and reflects the queue acknowledgement", async t => {
@@ -153,8 +166,8 @@ test("let the user finish a stalled transcript explicitly, even after hanging up
   const slot = mount(t, { partial: true, text: "Unsent" })
   fireEvent.click(slot.getByRole("button", { name: "Start Codex Voice" }))
   const edit = await slot.findByRole("button", { name: "Edit request" })
-  assert.equal(slot.queryByRole("button", { name: "Send last request" }), null)
-  assert.equal(slot.queryByRole("button", { name: "Send full transcript" }), null)
+  assert.equal(slot.queryAllByRole("button", { name: "Send last request" }).length, 0)
+  assert.equal(slot.queryAllByRole("button", { name: "Send full transcript" }).length, 0)
   fireEvent.click(slot.getByRole("button", { name: "End call" }))
   fireEvent.click(edit)
   assert.match(slot.getByText(/unfinished transcript/).textContent, /Check the wording/)
@@ -337,8 +350,8 @@ for (const [action, expected] of [["Add last request", "Check the list."],
     const slot = mount(t, { fresh: true, text: "My private note", composer: { attachmentCount: 1 } })
     fireEvent.click(slot.getByRole("button", { name: "Start Codex Voice" }))
     const add = await slot.findByRole("button", { name: action })
-    assert.equal(slot.queryByRole("button", { name: "Send last request" }), null)
-    assert.equal(slot.queryByRole("button", { name: "Send full transcript" }), null)
+    assert.equal(slot.queryAllByRole("button", { name: "Send last request" }).length, 0)
+    assert.equal(slot.queryAllByRole("button", { name: "Send full transcript" }).length, 0)
     fireEvent.click(add)
     const c = slot.inspection.composer
     await waitFor(() => assert.ok(c.text.includes(expected), c.text))
@@ -417,4 +430,96 @@ for (const change of ["replaced draft", "new model", "new permission mode"]) {
     assert.deepEqual(slot.deliveries, [])
     assert.equal(slot.getByText(/Saved recap/).textContent.includes("Saved recap."), true)
   })
+}
+
+const agents = [["codex", "Codex"], ["claude-code", "Claude Code"], ["acp-antigravity", "Antigravity"]]
+for (const [providerId, name] of agents) {
+  test(name + " existing chat sends the request, transcript and summary to that chat and keeps the draft", async t => {
+    const slot = mount(t, { providerId, text: "My draft" })
+    fireEvent.click(slot.getByRole("button", { name: "Start Codex Voice" }))
+    fireEvent.click(await slot.findByRole("button", { name: "Edit request" }))
+    fireEvent.change(slot.getByRole("textbox"), { target: { value: "Only Friday." } })
+    fireEvent.click(slot.getByRole("button", { name: "Send to " + name }))
+    await slot.findByRole("button", { name: "Sent" })
+    fireEvent.click(slot.getByRole("button", { name: "Send full transcript" }))
+    await slot.findByRole("button", { name: "Transcript sent" })
+    fireEvent.click(slot.getByRole("button", { name: "Summarise and send" }))
+    await slot.findByRole("button", { name: "Summary sent" })
+    assert.deepEqual(slot.deliveries.map(d => [d.threadId, d.mode, d.input.length]),
+      Array(3).fill([threadId, "steer-if-supported", 1]))
+    assert.deepEqual(slot.deliveries.map(d => d.input[0].text), ["Only Friday.",
+      "Voice transcript (for context)\n\nYou — Check the list.\n\nCodex — I can help.",
+      "Voice call summary (for context)\n\nA list review was requested."])
+    // Model, permissions and other delivery settings stay with BB.
+    for (const d of slot.deliveries) assert.deepEqual(Object.keys(d).sort(), ["input", "mode", "threadId"])
+    assert.deepEqual([slot.begins[0].threadId, slot.begins[0].providerId], [threadId, providerId])
+    assert.deepEqual([slot.summaries[0].threadId, slot.summaries[0].providerId], [threadId, providerId])
+    assert.equal(slot.inspection.composer.text, "My draft")
+    assert.deepEqual(slot.inspection.composer.submits, [])
+    assert.deepEqual(slot.inspection.composer.selections, [])
+  })
+
+  test(name + " New thread submits once with its own pickers unchanged", async t => {
+    const selection = { providerId, model: "test-model", permissionMode: "accept-edits", projectId: context.projectId }
+    const slot = mount(t, { fresh: true, composer: { selection } })
+    fireEvent.click(slot.getByRole("button", { name: "Start Codex Voice" }))
+    await slot.findByRole("button", { name: "Edit request" })
+    assert.ok(slot.getByText("Sending starts a new " + name + " thread and ends this call."))
+    fireEvent.click(slot.getByRole("button", { name: "Edit request" }))
+    fireEvent.click(slot.getByRole("button", { name: "Send to " + name }))
+    await slot.findByRole("button", { name: "Sent" })
+    assert.deepEqual([slot.begins[0].threadId, slot.begins[0].providerId], [null, providerId])
+    assert.equal(slot.inspection.composer.submits.length, 1)
+    assert.deepEqual(slot.inspection.composer.selection, selection)
+    assert.deepEqual(slot.inspection.composer.selections, [])
+    assert.deepEqual(slot.deliveries, [])
+    assert.equal(track.readyState, "ended")
+  })
+
+  test(name + " says what OpenAI receives before the call starts", t => {
+    for (const fresh of [false, true]) {
+      const slot = mount(t, { providerId, fresh })
+      const start = slot.getByRole("button", { name: "Start Codex Voice" })
+      const note = start.getAttribute("aria-describedby")
+      if (providerId === "codex") {
+        assert.equal(note, null)
+        assert.equal(slot.queryAllByText(/OpenAI/).length, 0)
+      } else {
+        const text = slot.getByText(/OpenAI/)
+        assert.equal(text.id, note)
+        assert.equal(text.textContent, fresh ?
+          "A call shares your voice with OpenAI. Only what you send goes to " + name + "." :
+          "A call shares your voice and this chat's recent and new messages with OpenAI, including " + name + " replies.")
+      }
+      assert.deepEqual(slot.inspection.rpcCalls, [])
+      slot.lifecycle.unmount()
+    }
+  })
+}
+
+for (const [from, to] of [["codex", "claude-code"], ["claude-code", "acp-antigravity"], ["acp-antigravity", "codex"]]) {
+  for (const fresh of [false, true]) {
+    test("picking " + to + " during a " + from + (fresh ? " New thread" : " chat") + " call ends it and sends nothing", async t => {
+      const { target, pick } = withComposer()
+      let finish
+      const slot = mount(t, { providerId: from, fresh, target, text: fresh ? "" : "My draft",
+        agent: { summaryRead: () => new Promise(resolve => { finish = resolve }) } })
+      fireEvent.click(slot.getByRole("button", { name: "Start Codex Voice" }))
+      fireEvent.click(await slot.findByRole("button", { name: "Summarise and send" }))
+      await waitFor(() => assert.ok(finish))
+      await pick({ providerId: to })
+      assert.equal(slot.inspection.composer.selection.providerId, to)
+      await waitFor(() => assert.equal(slot.cancelled.length, 1))
+      assert.equal(track.readyState, "ended")
+      finish({ status: "ready", text: "This must never reach BB." })
+      await new Promise(resolve => setImmediate(resolve))
+      // An existing chat hides voice until the picker matches again. New thread starts afresh.
+      assert.equal(slot.queryAllByRole("button", { name: "Start Codex Voice" }).length, fresh ? 1 : 0)
+      assert.equal(slot.queryAllByText(/Check the list/).length, 0)
+      assert.deepEqual(slot.deliveries, [])
+      assert.deepEqual(slot.inspection.composer.submits, [])
+      assert.equal(slot.inspection.composer.text, fresh ? "" : "My draft")
+      assert.equal(slot.begins.length, 1)
+    })
+  }
 }

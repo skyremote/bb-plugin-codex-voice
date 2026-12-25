@@ -6,7 +6,7 @@ import plugin from "../server.ts"
 import { Calls, Captions, validOffer } from "../lib/calls.ts"
 import { mergeCaptions } from "../lib/browser.ts"
 import { completedCall } from "../lib/handoff.ts"
-import { MAX_LINES, VoiceError } from "../lib/shared.ts"
+import { MAX_LINES, providerIds, VoiceError } from "../lib/shared.ts"
 
 export const offer = "v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=fingerprint:sha-256 AB:CD\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n"
 const id = "thr_one"
@@ -24,7 +24,7 @@ function setup(options = {}) {
   }, e => {
     events.push(e)
     return {
-      async start(sdp, history) { started.push({ sdp, history }); e.ready("answer") },
+      async start(sdp, history, newThread, providerId) { started.push({ sdp, history, newThread, providerId }); e.ready("answer") },
       async append(item) { updates.push(item); await tick() },
       async close() { stopped.push(1) },
     }
@@ -60,8 +60,8 @@ test("overlapping speakers stay separate and the server releases only acknowledg
 
 test("a second tab cannot take over, read or close the first session", async () => {
   const { calls, started, events, stopped } = setup()
-  assert.deepEqual(calls.begin(handle, offer), {})
-  assert.equal(calls.begin(other, offer).error, "busy")
+  assert.deepEqual(calls.begin(handle, "codex", offer), {})
+  assert.equal(calls.begin(other, "codex", offer).error, "busy")
   await tick()
   assert.deepEqual(started[0].history, [{ role: "user", text: "hello" }])
   events[0].caption("user", "private", true)
@@ -87,7 +87,7 @@ test("a second tab cannot take over, read or close the first session", async () 
 
 test("a call longer than the old window keeps every completed turn in order through bursts and retries", async () => {
   const { calls, events } = setup()
-  calls.begin(handle, offer)
+  calls.begin(handle, "codex", offer)
   await tick()
   const total = 3 * MAX_LINES + 1
   for (let n = 1; n <= total; n++) events[0].caption(n % 2 ? "user" : "assistant", "Turn " + n, true)
@@ -114,7 +114,7 @@ test("a call longer than the old window keeps every completed turn in order thro
 
 test("sync serialises BB updates and ignores other threads, work rows and repeated events", async () => {
   const { calls, rows, updates } = setup()
-  calls.begin(handle, offer)
+  calls.begin(handle, "codex", offer)
   await tick()
   rows.push(row(2, "second"))
   calls.events({ ...thread, id: "thr_two" }, 2)
@@ -133,7 +133,7 @@ test("sync serialises BB updates and ignores other threads, work rows and repeat
 test("cancel while reading history never opens a late native session", async () => {
   let finish
   const { calls, started } = setup({ get: () => new Promise(resolve => { finish = resolve }) })
-  calls.begin(handle, offer)
+  calls.begin(handle, "codex", offer)
   await calls.end(handle)
   finish(thread)
   await tick()
@@ -144,7 +144,7 @@ test("cancel while reading history never opens a late native session", async () 
 test("a stale client, a provider change and a plugin unload all close Codex", async () => {
   for (const reason of ["stale", "provider", "unload", "archived"]) {
     const { calls, stopped } = setup()
-    calls.begin(handle, offer)
+    calls.begin(handle, "codex", offer)
     await tick()
     if (reason === "stale") calls.sweep(Date.now() + 38_000)
     if (reason === "provider") calls.events({ ...thread, providerId: "claude-code" }, 4)
@@ -158,13 +158,13 @@ test("a stale client, a provider change and a plugin unload all close Codex", as
 
 test("unavailable threads and native errors close the call without leaking data", async () => {
   const bad = setup({ get: async () => ({ ...thread, providerId: "acp-cursor" }) })
-  bad.calls.begin(handle, offer)
+  bad.calls.begin(handle, "codex", offer)
   await tick()
   assert.equal((await bad.calls.read(handle, -1, false)).error, "thread")
   assert.equal(bad.started.length, 0)
   await bad.calls.dispose()
   const { calls, events } = setup()
-  calls.begin(handle, offer)
+  calls.begin(handle, "codex", offer)
   await tick()
   events[0].caption("user", "private", true)
   events[0].fail(new VoiceError("limit"))
@@ -181,10 +181,13 @@ test("BB wire schemas reject forged context, invalid identifiers and oversized o
     await plugin(bb)
     const rpc = (name, args) => harness.behavior.callRpc(name, args)
     assert.equal((await rpc("read", { ...handle, revision: -1, answered: false })).error, "expired")
-    for (const changes of [{ initialItems: [] }, { sessionId: "short" }, { threadId: "../other" }, { offer: "x".repeat(90_000) }]) {
-      await assert.rejects(() => rpc("begin", { ...handle, offer, ...changes }))
+    for (const changes of [{ initialItems: [] }, { sessionId: "short" }, { threadId: "../other" }, { offer: "x".repeat(90_000) },
+      { providerId: "acp-opencode" }, { providerId: "gemini" }, { providerId: null }, { providerId: undefined }]) {
+      await assert.rejects(() => rpc("begin", { ...handle, providerId: "codex", offer, ...changes }))
     }
-    assert.equal((await rpc("begin", { ...handle, offer: "bad" })).error, "realtime")
+    for (const providerId of providerIds) {
+      assert.equal((await rpc("begin", { ...handle, providerId, offer: "bad" })).error, "realtime")
+    }
     assert.equal(await rpc("end", handle), null)
   } finally { await harness.lifecycle.dispose() }
 })
@@ -198,10 +201,10 @@ test("New thread never looks up history or accepts events from an existing chat"
   const fresh = { threadId: null, sessionId: crypto.randomUUID() }
   const otherWindow = { threadId: null, sessionId: crypto.randomUUID() }
   try {
-    assert.deepEqual(calls.begin(fresh, offer), {})
-    assert.equal(calls.begin(otherWindow, offer).error, "busy")
+    assert.deepEqual(calls.begin(fresh, "codex", offer), {})
+    assert.equal(calls.begin(otherWindow, "codex", offer).error, "busy")
     await tick()
-    assert.deepEqual(started, [{ sdp: offer, history: [] }])
+    assert.deepEqual(started, [{ sdp: offer, history: [], newThread: true, providerId: "codex" }])
     calls.events(thread, 5)
     calls.closeThread(id)
     events[0].caption("user", "A first message", true)
@@ -216,6 +219,72 @@ test("New thread never looks up history or accepts events from an existing chat"
     assert.deepEqual(updates, [])
     await calls.end(fresh)
     assert.equal(stopped.length, 1)
-    assert.deepEqual(calls.begin(otherWindow, offer), {})
+    assert.deepEqual(calls.begin(otherWindow, "codex", offer), {})
   } finally { await calls.dispose() }
+})
+
+for (const providerId of providerIds) {
+  test("a " + providerId + " chat supplies its own history and live updates, and nothing after it changes provider", async () => {
+    const mine = { ...thread, providerId }
+    const { calls, started, updates, stopped, rows } = setup({ get: async () => mine })
+    calls.begin(handle, providerId, offer)
+    await tick()
+    assert.deepEqual(started, [{ sdp: offer, history: [{ role: "user", text: "hello" }], newThread: false, providerId }])
+    rows.push({ ...row(2, "A new reply"), role: "assistant" })
+    calls.events(mine, 2)
+    await tick(); await tick(); await tick()
+    assert.deepEqual(updates, [{ role: "assistant", text: "A new reply" }])
+    assert.equal(stopped.length, 0)
+    // Every other provider ends the call, including the supported ones.
+    rows.push(row(3, "Not for this call"))
+    calls.events({ ...thread, providerId: providerIds.find(id => id !== providerId) }, 3)
+    await tick(); await tick()
+    assert.equal(updates.length, 1)
+    assert.equal(stopped.length, 1)
+    assert.equal((await calls.read(handle, -1, false)).error, "thread")
+    await calls.dispose()
+  })
+
+  test("a call asking for " + providerId + " cannot open another provider's chat", async () => {
+    for (const actual of [...providerIds, "acp-opencode"].filter(id => id !== providerId)) {
+      let reads = 0
+      const { calls, started } = setup({ get: async () => ({ ...thread, providerId: actual }),
+        timeline: async () => { reads++; return { rows: [row(1)], maxSeq: 1 } } })
+      calls.begin(handle, providerId, offer)
+      await tick()
+      assert.equal((await calls.read(handle, -1, false)).error, "thread")
+      assert.equal(reads, 0)
+      assert.equal(started.length, 0)
+      await calls.dispose()
+    }
+  })
+}
+
+test("a provider found to have changed during a context update ends the call without sharing it", async () => {
+  let providerId = "claude-code"
+  const { calls, updates, stopped, rows } = setup({ get: async () => ({ ...thread, providerId }) })
+  calls.begin(handle, "claude-code", offer)
+  await tick()
+  rows.push(row(2, "Not for this call"))
+  providerId = "acp-antigravity"
+  calls.events({ ...thread, providerId: "claude-code" }, 2)
+  await tick(); await tick()
+  assert.deepEqual(updates, [])
+  assert.equal(stopped.length, 1)
+  await calls.dispose()
+})
+
+test("New thread can move straight from one provider to another once the first call ends", async () => {
+  const { calls, started } = setup()
+  const first = { threadId: null, sessionId: crypto.randomUUID() }
+  const second = { threadId: null, sessionId: crypto.randomUUID() }
+  calls.begin(first, "codex", offer)
+  await tick()
+  const ending = calls.end(first)
+  assert.deepEqual(calls.begin(second, "claude-code", offer), {})
+  await ending
+  await tick()
+  assert.deepEqual(started.map(call => [call.providerId, call.history]), [["codex", []], ["claude-code", []]])
+  assert.equal((await calls.read(second, -1, false)).phase, "ready")
+  await calls.dispose()
 })

@@ -1,13 +1,15 @@
 {
   "name": "bb-plugin-codex-voice",
-  "version": "0.1.0",
-  "description": "Start a Codex thread by voice or talk through an existing chat. Send your last request, the full transcript or a summary.",
+  "version": "0.2.0",
+  "description": "Start a Codex, Claude Code or Antigravity thread by voice or talk through an existing chat. Send your last request, the full transcript or a summary.",
   "author": "NavAIgate GmbH & Co. KG",
   "license": "SEE LICENSE IN LICENSE",
   "type": "module",
   "keywords": [
     "bb-plugin",
     "codex",
+    "claude-code",
+    "antigravity",
     "voice",
     "chatgpt",
     "transcript",
@@ -34,7 +36,7 @@
   },
   "bb": {
     "name": "Codex Voice",
-    "description": "Start a Codex thread by voice or talk through an existing chat. Send your last request, the full transcript or a summary.",
+    "description": "Start a Codex, Claude Code or Antigravity thread by voice or talk through an existing chat. Send your last request, the full transcript or a summary.",
     "branding": {
       "icon": "AudioLines"
     },

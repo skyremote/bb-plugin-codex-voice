@@ -3,7 +3,7 @@ import assert from "node:assert/strict"
 import { setImmediate as tick } from "node:timers/promises"
 import { createFakePluginHost } from "@get-bb/plugin-sdk/testing"
 import { SummaryJobs, summarise } from "../lib/summary.ts"
-import { MAX_SUMMARY_INPUT, VoiceError } from "../lib/shared.ts"
+import { MAX_SUMMARY_INPUT, providerIds, VoiceError } from "../lib/shared.ts"
 import plugin from "../server.ts"
 
 const first = { threadId: "thr_this", jobId: crypto.randomUUID() }
@@ -14,8 +14,8 @@ const sample = [{ role: "user", text: "Choose B." }, { role: "assistant", text: 
 test("scope a summary to its initiating panel, reject concurrent jobs and remove the result on collection", async () => {
   const starts = []
   const jobs = new SummaryJobs(reader, async turns => { starts.push(turns); return "Option B was selected." })
-  assert.equal((await jobs.start(first, sample)).status, "running")
-  assert.equal((await jobs.start(other, sample)).error, "summaryBusy")
+  assert.equal((await jobs.start(first, "codex", sample)).status, "running")
+  assert.equal((await jobs.start(other, "codex", sample)).error, "summaryBusy")
   assert.equal((await jobs.read(other)).status, "failed")
   jobs.cancel(other)
   assert.deepEqual(await jobs.read(first), { status: "ready", text: "Option B was selected." })
@@ -29,7 +29,7 @@ test("a change of thread or provider before startup never gives the agent a tran
     let calls = 0
     const jobs = new SummaryJobs({ get: async arg => ({ ...await reader.get(arg), ...changes }) },
       async () => { calls++; return "Wrong." })
-    await jobs.start(first, sample)
+    await jobs.start(first, "codex", sample)
     assert.deepEqual(await jobs.read(first), { status: "failed", error: "thread" })
     assert.equal(calls, 0)
     await jobs.dispose()
@@ -42,7 +42,7 @@ test("expired, cancelled, archived and disposed summaries cannot return a late r
     const jobs = new SummaryJobs(reader, async (_, signal) => new Promise(resolve => {
       signal.addEventListener("abort", () => { aborted = true; resolve("Too late.") })
     }))
-    await jobs.start(first, sample)
+    await jobs.start(first, "codex", sample)
     await tick()
     const result = jobs.read(first)
     if (action === "cancel") jobs.cancel(first)
@@ -53,7 +53,7 @@ test("expired, cancelled, archived and disposed summaries cannot return a late r
     assert.equal(aborted, true)
     assert.equal((await jobs.read(first)).status, "failed")
     await jobs.dispose()
-    assert.equal((await jobs.start(first, sample)).status, "failed")
+    assert.equal((await jobs.start(first, "codex", sample)).status, "failed")
   }
 })
 
@@ -68,10 +68,10 @@ test("do not start an agent for empty, cancelled or too-large input", async () =
 
 test("redact provider errors and keep the original transcript out of error results", async () => {
   const jobs = new SummaryJobs(reader, async () => { throw new Error("some sensitive speech") })
-  await jobs.start(first, sample)
+  await jobs.start(first, "codex", sample)
   assert.deepEqual(await jobs.read(first), { status: "failed", error: "summary" })
   const limited = new SummaryJobs(reader, async () => { throw new VoiceError("limit") })
-  await limited.start(first, sample)
+  await limited.start(first, "codex", sample)
   assert.deepEqual(await limited.read(first), { status: "failed", error: "limit" })
   await Promise.all([jobs.dispose(), limited.dispose()])
 })
@@ -84,9 +84,9 @@ test("RPC accepts only labelled voice lines and a valid job handle", async () =>
     for (const changes of [
       { turns: [] }, { turns: [{ role: "developer", text: "instructions" }] },
       { turns: [{ role: "user", text: "in progress", final: false }] },
-      { provider: "elsewhere" }, { jobId: "bad" }, { threadId: "unscoped" },
+      { provider: "elsewhere" }, { providerId: "acp-opencode" }, { providerId: undefined }, { jobId: "bad" }, { threadId: "unscoped" },
     ]) {
-      await assert.rejects(() => rpc("summaryStart", { ...first, turns: sample, ...changes }))
+      await assert.rejects(() => rpc("summaryStart", { ...first, providerId: "codex", turns: sample, ...changes }))
     }
     assert.equal((await rpc("summaryRead", first)).status, "failed")
     assert.equal(await rpc("summaryCancel", first), null)
@@ -101,11 +101,57 @@ test("a New thread summary needs no existing BB chat and cannot be collected fro
   })
   const fresh = { threadId: null, jobId: crypto.randomUUID() }
   try {
-    assert.deepEqual(await jobs.start(fresh, sample), { status: "running" })
+    assert.deepEqual(await jobs.start(fresh, "codex", sample), { status: "running" })
     assert.equal((await jobs.read({ ...fresh, threadId: first.threadId })).status, "failed")
     assert.equal((await jobs.read({ ...fresh, jobId: crypto.randomUUID() })).status, "failed")
     jobs.closeThread(first.threadId)
     assert.deepEqual(await jobs.read(fresh), { status: "ready", text: "Option B was selected." })
     assert.equal(lookups, 0)
   } finally { await jobs.dispose() }
+})
+
+test("a summary runs for each supported provider and only for the one the chat still uses", async () => {
+  for (const wanted of providerIds) {
+    for (const providerId of [...providerIds, "acp-opencode"]) {
+      let runs = 0
+      const jobs = new SummaryJobs({ get: async ({ threadId }) => ({ id: threadId, providerId }) },
+        async () => { runs++; return "Option B was selected." })
+      await jobs.start(first, wanted, sample)
+      const result = await jobs.read(first)
+      if (providerId === wanted) assert.deepEqual(result, { status: "ready", text: "Option B was selected." })
+      else assert.deepEqual(result, { status: "failed", error: "thread" })
+      assert.equal(runs, providerId === wanted ? 1 : 0)
+      await jobs.dispose()
+    }
+  }
+})
+
+test("BB events cancel a running summary only when its own chat changes provider", async () => {
+  let aborted = false
+  const jobs = new SummaryJobs({ get: async ({ threadId }) => ({ id: threadId, providerId: "claude-code" }) },
+    async (_, signal) => new Promise(resolve => signal.addEventListener("abort", () => { aborted = true; resolve("Too late.") })))
+  await jobs.start(first, "claude-code", sample)
+  await tick()
+  jobs.events({ id: first.threadId, providerId: "claude-code" })
+  jobs.events({ id: "thr_another", providerId: "codex" })
+  assert.equal(aborted, false)
+  jobs.events({ id: first.threadId, providerId: "codex" })
+  assert.equal(aborted, true)
+  assert.equal((await jobs.read(first)).status, "failed")
+  await jobs.dispose()
+})
+
+test("the plugin passes BB's thread events to a running summary", async () => {
+  const { bb, harness } = createFakePluginHost({ pluginId: "codex-voice",
+    // Hold the lookup open so this test never starts a Codex process.
+    sdk: { threads: { get: () => new Promise(() => {}) } } })
+  await plugin(bb)
+  const job = { ...first, providerId: "claude-code", turns: sample }
+  const change = providerId => harness.behavior.emitThreadEvent("experimental_thread.events",
+    { thread: { id: first.threadId, providerId, archivedAt: null, deletedAt: null }, sequence: 2 })
+  assert.equal((await harness.behavior.callRpc("summaryStart", job)).status, "running")
+  assert.deepEqual((await change("claude-code")).errors, [])
+  assert.equal((await harness.behavior.callRpc("summaryStart", job)).error, "summaryBusy")
+  assert.deepEqual((await change("acp-antigravity")).errors, [])
+  assert.equal((await harness.behavior.callRpc("summaryRead", first)).status, "failed")
 })

@@ -3,7 +3,7 @@ import { asSpeech, checkThread, readContext } from "./context.ts"
 import type { NativeEvents, VoiceLink } from "./native.ts"
 import {
   codeOf, LEASE_MS, MAX_CAPTION, MAX_LINES, VoiceError,
-  type Caption, type Handle, type Problem, type Speaker,
+  type Caption, type Handle, type Problem, type ProviderId, type Speaker,
 } from "./shared.ts"
 
 type Threads = BbPluginApi["sdk"]["threads"]
@@ -64,6 +64,7 @@ export class Captions {
 
 class Call {
   readonly handle: Handle
+  readonly providerId: ProviderId
   private threads: Threads
   private link?: VoiceLink
   private done?: Promise<void>
@@ -81,8 +82,9 @@ class Call {
   private endTime = Date.now() + LEASE_MS
   private deadline?: ReturnType<typeof setTimeout>
 
-  constructor(handle: Handle, threads: Threads) {
+  constructor(handle: Handle, providerId: ProviderId, threads: Threads) {
     this.handle = handle
+    this.providerId = providerId
     this.threads = threads
   }
 
@@ -98,7 +100,8 @@ class Call {
     this.deadline = setTimeout(() => void this.stop("timeout"), 38_000)
     try {
       const { threadId } = this.handle
-      const initial = threadId === null ? { items: [], cursor: 0 } : await readContext(this.threads, threadId)
+      const initial = threadId === null ? { items: [], cursor: 0 } :
+        await readContext(this.threads, threadId, this.providerId)
       if (this.closed) return
       this.cursor = initial.cursor
       this.contextCount = initial.items.length
@@ -120,7 +123,7 @@ class Call {
         thinking: active => { this.thinking = active; this.notify() },
         fail: error => void this.stop(error.code),
       })
-      await this.link.start(offer, asSpeech(initial.items), threadId === null)
+      await this.link.start(offer, asSpeech(initial.items), threadId === null, this.providerId)
     } catch (error) {
       await this.stop(codeOf(error, "codex"))
     }
@@ -138,7 +141,7 @@ class Call {
     try {
       while (!this.closed && this.target > this.cursor) {
         const target = this.target
-        const update = await readContext(this.threads, threadId, this.cursor)
+        const update = await readContext(this.threads, threadId, this.providerId, this.cursor)
         if (this.closed) return
         for (const item of asSpeech(update.items)) {
           if (this.closed) return
@@ -204,11 +207,11 @@ export class Calls {
     this.create = factory
   }
 
-  begin(handle: Handle, offer: string): { error?: Problem } {
+  begin(handle: Handle, providerId: ProviderId, offer: string): { error?: Problem } {
     if (this.disposed || !validOffer(offer)) return { error: "realtime" }
     const existing = this.calls.get(handle.threadId)
     if (existing && !existing.closed) return { error: "busy" }
-    const call = new Call(handle, this.threads)
+    const call = new Call(handle, providerId, this.threads)
     this.calls.set(handle.threadId, call)
     void call.connect(offer, this.create)
     return {}
@@ -235,7 +238,7 @@ export class Calls {
   events(thread: Parameters<typeof checkThread>[0], sequence: number) {
     const call = this.calls.get(thread.id)
     if (!call || call.closed || call.handle.threadId === null) return
-    try { checkThread(thread, call.handle.threadId) }
+    try { checkThread(thread, call.handle.threadId, call.providerId) }
     catch { void call.stop("thread"); return }
     call.changed(sequence)
   }

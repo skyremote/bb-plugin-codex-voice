@@ -5,10 +5,11 @@ import { NativeVoice } from "./lib/native.ts"
 import { SummaryJobs } from "./lib/summary.ts"
 import {
   errors, MAX_ANSWER, MAX_CAPTION, MAX_LINES, MAX_OFFER, MAX_SUMMARY_INPUT,
-  MAX_SUMMARY_OUTPUT, type Problem,
+  MAX_SUMMARY_OUTPUT, providerIds, type Problem,
 } from "./lib/shared.ts"
 
 const threadId = z.string().regex(/^thr_[a-z0-9_-]{1,128}$/i).nullable()
+const providerId = z.enum(providerIds)
 const handle = z.strictObject({
   threadId,
   sessionId: z.uuid(),
@@ -39,7 +40,7 @@ const snapshot = z.strictObject({
 
 export const rpcContract = defineRpcContract({
   begin: {
-    input: handle.extend({ offer: z.string().min(1).max(MAX_OFFER) }),
+    input: handle.extend({ providerId, offer: z.string().min(1).max(MAX_OFFER) }),
     output: z.strictObject({ error: problem.optional() }),
   },
   read: {
@@ -48,7 +49,7 @@ export const rpcContract = defineRpcContract({
   },
   end: { input: handle, output: z.null() },
   summaryStart: {
-    input: job.extend({ turns: z.array(speech).min(1).max(MAX_SUMMARY_INPUT / 30) }),
+    input: job.extend({ providerId, turns: z.array(speech).min(1).max(MAX_SUMMARY_INPUT / 30) }),
     output: summary,
   },
   summaryRead: { input: job, output: summary },
@@ -60,19 +61,19 @@ export default function plugin(bb: BbPluginApi) {
   const summaries = new SummaryJobs(bb.sdk.threads)
   // SDP and captions stay on the initiating client's RPCs. No broadcast channel or file storage.
   bb.rpc.register(rpcContract, {
-    begin: ({ offer, ...handle }) => calls.begin(handle, offer),
+    begin: ({ offer, providerId, ...handle }) => calls.begin(handle, providerId, offer),
     read: ({ revision, answered, ...handle }) => calls.read(handle, revision, answered),
     async end(handle) {
       await calls.end(handle)
       return null
     },
-    summaryStart: ({ turns, ...handle }) => summaries.start(handle, turns),
+    summaryStart: ({ turns, providerId, ...handle }) => summaries.start(handle, providerId, turns),
     summaryRead: handle => summaries.read(handle),
     summaryCancel: handle => { summaries.cancel(handle); return null },
   })
   bb.events.on("experimental_thread.events", ({ thread, sequence }) => {
     calls.events(thread, sequence)
-    if (thread.providerId !== "codex") summaries.closeThread(thread.id)
+    summaries.events(thread)
   })
   const closeThread = (id: string) => {
     calls.closeThread(id)

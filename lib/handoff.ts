@@ -1,21 +1,21 @@
 import type { PluginComposerApi, useRpc, useSdk } from "@get-bb/plugin-sdk/app"
 import type { rpcContract } from "../server.ts"
-import { MAX_SUMMARY_INPUT, VoiceError, type Caption, type Speech, type ThreadId } from "./shared.ts"
+import { MAX_SUMMARY_INPUT, VoiceError, type Caption, type Speech, type Target } from "./shared.ts"
 
 type Composer = Pick<PluginComposerApi, "scope" | "key" | "selection" | "isSubmitting" | "insert" | "focus"
   | "isSubmittingBlocked" | "isEmpty" | "attachmentCount" | "draft" | "replace" | "submit">
 type Sender = Pick<ReturnType<typeof useSdk>["threads"], "send">
 type Rpc = ReturnType<typeof useRpc<typeof rpcContract>>
 
-function checkTarget(composer: Composer, threadId: ThreadId) {
+function checkTarget(composer: Composer, { threadId, providerId }: Target) {
   if (threadId === null) {
-    if (composer.scope.kind !== "new-thread" || composer.selection?.providerId !== "codex") {
+    if (composer.scope.kind !== "new-thread" || composer.selection?.providerId !== providerId) {
       throw new VoiceError("thread")
     }
     return
   }
   if (composer.scope.kind !== "thread" || composer.scope.threadId !== threadId ||
-      (composer.selection?.providerId && composer.selection.providerId !== "codex")) {
+      (composer.selection?.providerId && composer.selection.providerId !== providerId)) {
     throw new VoiceError("thread")
   }
 }
@@ -36,14 +36,14 @@ export function completedCall(lines: Caption[]) {
   }
 }
 
-export async function makeSummary(rpc: Rpc, threadId: ThreadId, turns: Speech[], signal: AbortSignal) {
+export async function makeSummary(rpc: Rpc, { threadId, providerId }: Target, turns: Speech[], signal: AbortSignal) {
   if (signal.aborted || !turns.some(line => line.role === "user")) throw new VoiceError("summary")
   if (JSON.stringify(turns).length > MAX_SUMMARY_INPUT) throw new VoiceError("summaryLong")
   const handle = { threadId, jobId: crypto.randomUUID() }
   const cancel = () => { void rpc.call("summaryCancel", handle).catch(() => {}) }
   signal.addEventListener("abort", cancel, { once: true })
   try {
-    let result = await rpc.call("summaryStart", { ...handle, turns })
+    let result = await rpc.call("summaryStart", { ...handle, providerId, turns })
     while (!signal.aborted && result.status === "running") {
       result = await rpc.call("summaryRead", handle)
     }
@@ -65,20 +65,20 @@ export function requestText(request: Caption, context = "") {
   return "Voice conversation for context only\n\n" + context + "\n\nMy request\n\n" + text
 }
 
-export function addTextToDraft(composer: Composer, threadId: ThreadId, text: string) {
-  checkTarget(composer, threadId)
+export function addTextToDraft(composer: Composer, target: Target, text: string) {
+  checkTarget(composer, target)
   if (composer.isSubmitting || !text.trim()) throw new VoiceError("draft")
-  if (threadId !== null || composer.draft.text !== text) composer.insert(text, { at: "end", block: true })
+  if (target.threadId !== null || composer.draft.text !== text) composer.insert(text, { at: "end", block: true })
   composer.focus()
 }
 
-export function addToDraft(composer: Composer, threadId: ThreadId, request: Caption, context = "") {
-  addTextToDraft(composer, threadId, requestText(request, context))
+export function addToDraft(composer: Composer, target: Target, request: Caption, context = "") {
+  addTextToDraft(composer, target, requestText(request, context))
 }
 
-export async function sendRequest(threads: Sender, composer: Composer, threadId: ThreadId,
+export async function sendRequest(threads: Sender, composer: Composer, target: Target,
   request: Caption, context = "", signal?: AbortSignal) {
-  return sendText(threads, composer, threadId, requestText(request, context), signal)
+  return sendText(threads, composer, target, requestText(request, context), signal)
 }
 
 export function hasDraft(composer: Composer) {
@@ -100,7 +100,7 @@ export function watchNewThread(composer: Composer) {
   }
 }
 
-async function submitFirst(composer: Composer, text: string, signal?: AbortSignal) {
+async function submitFirst(composer: Composer, target: Target, text: string, signal?: AbortSignal) {
   // Use BB's own first-message flow so project, model, permissions and
   // environment all come from the on-screen pickers. Require an empty draft.
   if (composer.isSubmitting || hasDraft(composer)) throw new VoiceError("draftChanged")
@@ -114,7 +114,7 @@ async function submitFirst(composer: Composer, text: string, signal?: AbortSigna
   // clears on the next render. Wait for readiness BEFORE the sole submit.
   const deadline = Date.now() + 1_000
   while (true) {
-    checkTarget(composer, null)
+    checkTarget(composer, target)
     assertCurrent()
     if (signal?.aborted || draft.text !== text || draft.mentions.length || draft.attachments.length ||
         composer.attachmentCount) throw new VoiceError("draftChanged")
@@ -127,10 +127,11 @@ async function submitFirst(composer: Composer, text: string, signal?: AbortSigna
   return "sent" as const
 }
 
-export async function sendText(threads: Sender, composer: Composer, threadId: ThreadId, text: string, signal?: AbortSignal) {
-  checkTarget(composer, threadId)
+export async function sendText(threads: Sender, composer: Composer, target: Target, text: string, signal?: AbortSignal) {
+  const { threadId } = target
+  checkTarget(composer, target)
   if (!text.trim() || signal?.aborted) throw new VoiceError("handoff")
-  if (threadId === null) return submitFirst(composer, text, signal)
+  if (threadId === null) return submitFirst(composer, target, text, signal)
   // BB accepts this independently of the editor. Its queued or sent acknowledgement
   // is the only success signal. Never retry a send or touch the existing text or files.
   const result = await threads.send({

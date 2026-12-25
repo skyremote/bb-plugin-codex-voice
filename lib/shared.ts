@@ -3,13 +3,27 @@ export type Speech = { role: Speaker; text: string }
 export type Caption = Speech & { id: number; final: boolean }
 // null is BB's New thread screen. It has no history or thread to send to yet.
 export type ThreadId = string | null
+// The BB providers whose chats can use voice, with the names BB's users see.
+// Antigravity and Claude Code are agents, not models. Never name a model here.
+export const providers = {
+  codex: "Codex",
+  "claude-code": "Claude Code",
+  "acp-antigravity": "Antigravity",
+} as const
+export type ProviderId = keyof typeof providers
+export const providerIds = Object.keys(providers) as [ProviderId, ...ProviderId[]]
+export function isSupported(id: string | null | undefined): id is ProviderId {
+  return id != null && Object.hasOwn(providers, id)
+}
+// A call belongs to one chat and one provider. Both must still match on every send.
+export type Target = { threadId: ThreadId; providerId: ProviderId }
 export type Handle = { threadId: ThreadId; sessionId: string }
 export type SummaryHandle = { threadId: ThreadId; jobId: string }
 export type SummaryResult = { status: "running" } | { status: "ready"; text: string } |
   { status: "failed"; error: Problem }
 
 export const errors = {
-  thread: "Select Codex in New thread or open an available Codex chat.",
+  thread: "Voice is not available for this chat. Open a Codex, Claude Code or Antigravity chat, or choose one of them in New thread.",
   busy: "This conversation already has a call. End it on the other device or try again in a moment.",
   codex: "BB could not start the Codex app server on the BB host.",
   account: "Sign in to Codex with ChatGPT on the BB host.",

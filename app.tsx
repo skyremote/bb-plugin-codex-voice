@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react"
+import { useEffect, useId, useMemo, useRef, useState } from "react"
 import {
   definePluginApp, experimental_useThread as useThread, useBbContext, useComposer, useRpc, useSdk,
 } from "@get-bb/plugin-sdk/app"
@@ -7,7 +7,7 @@ import {
   addTextToDraft, addToDraft, completedCall, discussion, hasDraft, makeSummary,
   requestText, sendRequest, sendText, watchNewThread,
 } from "./lib/handoff.ts"
-import { codeOf, errors, type Caption, type Problem, type ThreadId } from "./lib/shared.ts"
+import { codeOf, errors, isSupported, providers, type Caption, type Problem, type Target } from "./lib/shared.ts"
 import type { rpcContract } from "./server.ts"
 import "./voice.css"
 
@@ -40,7 +40,11 @@ function Timer() {
 type Share = "transcript" | "summary"
 type Receipt = { key: string; delivery: "sent" | "queued"; count: number; mode: Share }
 
-function VoicePanel({ threadId }: { threadId: ThreadId }) {
+// The key on this panel includes both fields, so a new chat or provider always gets a new panel.
+function VoicePanel({ threadId, providerId }: Target) {
+  const target: Target = { threadId, providerId }
+  const agent = providers[providerId]
+  const disclosure = useId()
   const rpc = useRpc<typeof rpcContract>()
   const sdk = useSdk()
   const composer = useComposer()
@@ -105,7 +109,7 @@ function VoicePanel({ threadId }: { threadId: ThreadId }) {
     setActionError(undefined)
     setExpanded(false)
     stick.current = true
-    const next = new BrowserCall(rpc, threadId, value => {
+    const next = new BrowserCall(rpc, target, value => {
       if (call.current === next) setState(value)
     })
     call.current = next
@@ -130,7 +134,7 @@ function VoicePanel({ threadId }: { threadId: ThreadId }) {
         if (summary?.key === snapshot.key) text = summary.text
         else {
           setSharing("summarising")
-          text = await makeSummary(rpc, threadId, snapshot.turns, controller.signal)
+          text = await makeSummary(rpc, target, snapshot.turns, controller.signal)
           if (!current()) return
           setSummary({ key: snapshot.key, text })
         }
@@ -139,12 +143,12 @@ function VoicePanel({ threadId }: { threadId: ThreadId }) {
       posting = true
       assertDestination?.()
       if (draftMode) {
-        addTextToDraft(composer, threadId, text)
+        addTextToDraft(composer, target, text)
         setAdded(true)
         return
       }
       setSharing(mode)
-      const delivery = await sendText(sdk.threads, composer, threadId, text, controller.signal)
+      const delivery = await sendText(sdk.threads, composer, target, text, controller.signal)
       if (current()) {
         if (first) active?.stop()
         const receipt = { key: snapshot.key, count, delivery, mode }
@@ -178,14 +182,14 @@ function VoicePanel({ threadId }: { threadId: ThreadId }) {
     setShareError(undefined)
     try {
       if (send) {
-        const delivery = await sendRequest(sdk.threads, composer, threadId, confirmed, context, controller.signal)
+        const delivery = await sendRequest(sdk.threads, composer, target, confirmed, context, controller.signal)
         if (call.current === active) {
           if (first) active?.stop()
           setSent({ id: request.id, delivery })
           setEdit(undefined)
         }
       } else {
-        addToDraft(composer, threadId, confirmed, context)
+        addToDraft(composer, target, confirmed, context)
         setAdded(true)
         setEdit(undefined)
       }
@@ -200,10 +204,16 @@ function VoicePanel({ threadId }: { threadId: ThreadId }) {
   if (state.phase === "idle") {
     return <div className="bb-codex-voice">
       <button type="button" className="cv-start" onClick={start} aria-label="Start Codex Voice"
+        aria-describedby={providerId === "codex" ? undefined : disclosure}
         title={first ? "Talk to Codex before sending your first message. Uses your ChatGPT sign-in." :
           "Talk to Codex with the recent messages in this chat. Uses your ChatGPT sign-in."}>
         <Wave/><strong>Codex Voice</strong><span>{first ? "Start by voice" : "Talk about this chat"}</span>
       </button>
+      {/* Codex chats already go to OpenAI. For the others, say so before the first tap. */}
+      {providerId !== "codex" && <div className="cv-help cv-disclosure" id={disclosure}>
+        {first ? `A call shares your voice with OpenAI. Only what you send goes to ${agent}.` :
+          `A call shares your voice and this chat's recent and new messages with OpenAI, including ${agent} replies.`}
+      </div>}
     </div>
   }
 
@@ -285,7 +295,7 @@ function VoicePanel({ threadId }: { threadId: ThreadId }) {
       {first && !started && !busy ? <div className="cv-help" role="status">
         {draftMode ? added ? "Added to your draft. Review it below and press Send to start the thread." :
           "You have a draft. Add to it and review before sending, or clear the box to send by voice." :
-          "Sending starts a new Codex thread and ends this call."}
+          `Sending starts a new ${agent} thread and ends this call.`}
       </div> : added && !composer.isEmpty && <div className="cv-help" role="status">Added to the message box below. You can edit it there.</div>}
       <div className="cv-actions">
         {!edit && snapshot.hasUser && <button type="button" className="cv-quiet cv-view" aria-expanded={expanded}
@@ -305,7 +315,7 @@ function VoicePanel({ threadId }: { threadId: ThreadId }) {
             title={draftMode ? "Append to your unsent message below" : first ? "Start a new thread with this request" :
               "Send this request directly to the current thread. Your draft stays as it is."}
             onClick={() => void transfer(!draftMode)}>{working ? "Sending…" : delivered === "queued" ? "Queued" :
-              delivered ? "Sent" : draftMode ? "Add last request" : edit ? "Send to Codex" : "Send last request"}</button>}
+              delivered ? "Sent" : draftMode ? "Add last request" : edit ? `Send to ${agent}` : "Send last request"}</button>}
       </div>
       {!edit && snapshot.hasUser && <div className="cv-share">
         {notice && notice.key !== snapshot.key && <div className="cv-help cv-receipt" role="status">
@@ -335,22 +345,25 @@ function VoicePanel({ threadId }: { threadId: ThreadId }) {
   </section>
 }
 
-function CodexBanner({ threadId }: { threadId: string }) {
+function ThreadBanner({ threadId, picked }: { threadId: string; picked?: string }) {
   const { thread } = useThread(threadId)
-  if (thread?.providerId !== "codex" || thread.archivedAt || thread.deletedAt) return null
-  return <VoicePanel key={threadId} threadId={threadId} />
+  if (!thread || !isSupported(thread.providerId) || thread.archivedAt || thread.deletedAt) return null
+  // Picking another provider in an existing chat makes BB hand off to a new thread.
+  // Voice would then be about one chat and the message box about another.
+  if (picked && picked !== thread.providerId) return null
+  return <VoicePanel key={JSON.stringify([threadId, thread.providerId])} threadId={threadId} providerId={thread.providerId} />
 }
 
 function Banner() {
   const composer = useComposer()
   const route = useBbContext()
   if (composer.scope.kind === "new-thread") {
-    if (route.threadId || composer.selection?.providerId !== "codex") return null
-    return <VoicePanel key={JSON.stringify([composer.key, composer.scope.projectId])} threadId={null} />
+    const providerId = composer.selection?.providerId
+    if (route.threadId || !isSupported(providerId)) return null
+    return <VoicePanel key={JSON.stringify([composer.key, composer.scope.projectId, providerId])} threadId={null} providerId={providerId} />
   }
-  if (composer.scope.kind !== "thread" || composer.scope.threadId !== route.threadId ||
-      (composer.selection?.providerId && composer.selection.providerId !== "codex")) return null
-  return <CodexBanner threadId={composer.scope.threadId} />
+  if (composer.scope.kind !== "thread" || composer.scope.threadId !== route.threadId) return null
+  return <ThreadBanner threadId={composer.scope.threadId} picked={composer.selection?.providerId} />
 }
 
 export default definePluginApp(app => {

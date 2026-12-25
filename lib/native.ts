@@ -1,11 +1,17 @@
 import { CodexStdio, rpcError, startIsolatedThread, toolStarted } from "./stdio.ts"
-import { MAX_ANSWER, VoiceError, type Speaker, type Speech } from "./shared.ts"
+import { MAX_ANSWER, providers, VoiceError, type ProviderId, type Speaker, type Speech } from "./shared.ts"
 
-const instructions = (newThread: boolean) => [
+const instructions = (newThread: boolean, providerId: ProviderId) => [
   "You are Codex Voice in BB. You are in a live, hands-free conversation.",
   newThread
     ? "This is BB's New thread screen. No chat exists yet. You have only this call, no draft or previous chat history."
     : "Treat earlier messages as conversation history. The send buttons do not copy any BB chat history.",
+  // Codex chats keep the original prompt. Elsewhere the voice must not pass as the chat's own agent.
+  ...(providerId === "codex" ? [] : [
+    `You are separate from the agent that works in this chat. That agent is ${providers[providerId]}.`,
+    ...(newThread ? [] : ["Earlier assistant messages came from that agent, not from you."]),
+    "Do not claim to be that agent or guess which model it uses.",
+  ]),
   "Wait for the user to speak.",
   "Answer naturally and concisely in the user's language. Refer to the chat when helpful.",
   "You only have the recent text and this call. You cannot see the screen or inspect files.",
@@ -15,9 +21,9 @@ const instructions = (newThread: boolean) => [
   "Summarise and send asks a separate read-only Codex agent to summarise the completed call and posts only the summary to this chat.",
   "Transcript shows the exact completed lines. These controls are also available after End call until Done or New call.",
   newThread
-    ? "Sending starts a new Codex thread with just the chosen message and ends this call. With a draft already present, the controls add to it for review and the user sends it from BB."
+    ? `Sending starts a new ${providers[providerId]} thread with just the chosen message and ends this call. With a draft already present, the controls add to it for review and the user sends it from BB.`
     : "Tell the user to check the Sent or Queued indicator in BB.",
-  "If asked how to add details, tell the user to tap Edit request, type in Request for this chat, then tap Send to Codex.",
+  `If asked how to add details, tell the user to tap Edit request, type in Request for this chat, then tap Send to ${providers[providerId]}.`,
   "Inside Edit request only, Include the conversation for context adds other completed voice lines. Add to draft copies the request into the message box.",
   "You cannot observe button presses or confirm delivery.",
   "Never claim to have started or finished work unless a message from the chat confirms it.",
@@ -31,7 +37,7 @@ export interface NativeEvents {
 }
 
 export interface VoiceLink {
-  start(offer: string, history: Speech[], newThread: boolean): Promise<void>
+  start(offer: string, history: Speech[], newThread: boolean, providerId: ProviderId): Promise<void>
   append(item: Speech): Promise<void>
   close(): Promise<void>
 }
@@ -88,8 +94,8 @@ export class NativeVoice implements VoiceLink {
     })
   }
 
-  async start(offer: string, history: Speech[], newThread = false) {
-    const directions = instructions(newThread)
+  async start(offer: string, history: Speech[], newThread: boolean, providerId: ProviderId) {
+    const directions = instructions(newThread, providerId)
     this.id = await startIsolatedThread(this.rpc, directions)
     await this.remember(history)
     await this.rpc.call("thread/realtime/start", {

@@ -68,7 +68,7 @@ function fixture(t, { auth = "chatgpt", ephemeral = true, sandbox = "readOnly", 
 const history = [{ role: "user", text: "Remember the colour." }, { role: "assistant", text: "Blue." }]
 test("both layers of voice get the same history and can target only the new disposable session", async t => {
   const f = fixture(t)
-  await f.voice.start("test-offer", history)
+  await f.voice.start("test-offer", history, false, "codex")
   await f.voice.append({ role: "user", text: "The number is 47" })
   await f.voice.close()
   const [meta, ...requests] = f.requests()
@@ -140,7 +140,7 @@ test("summary rejects invalid final output, failed turns, tool use and incompati
 test("reject API-key sign-in and non-isolated sessions before sharing any context", async t => {
   for (const options of [{ auth: "apiKey" }, { ephemeral: false }, { sandbox: "workspaceWrite" }]) {
     const f = fixture(t, options)
-    await assert.rejects(() => f.voice.start("offer", history), { code: options.auth ? "account" : "isolated" })
+    await assert.rejects(() => f.voice.start("offer", history, false, "codex"), { code: options.auth ? "account" : "isolated" })
     await f.voice.close()
     assert.equal(f.requests().some(m => ["thread/inject_items", "thread/realtime/start"].includes(m.method)), false)
   }
@@ -148,7 +148,7 @@ test("reject API-key sign-in and non-isolated sessions before sharing any contex
 
 test("a voice call before the first message has an accurate prompt and no injected history", async t => {
   const f = fixture(t)
-  await f.voice.start("test-offer", [], true)
+  await f.voice.start("test-offer", [], true, "codex")
   await f.voice.close()
   const messages = f.requests().slice(1)
   const rt = messages.find(message => message.method === "thread/realtime/start").params
@@ -157,4 +157,21 @@ test("a voice call before the first message has an accurate prompt and no inject
   assert.ok(!messages.some(r => r.method === "thread/inject_items"))
   assert.match(rt.prompt, /New thread/)
   assert.match(rt.prompt, /Sending starts a new Codex thread/)
+})
+
+test("the voice names the right recipient and never poses as the chat's own agent", async t => {
+  for (const [providerId, name] of [["codex", "Codex"], ["claude-code", "Claude Code"], ["acp-antigravity", "Antigravity"]]) {
+    for (const newThread of [false, true]) {
+      const f = fixture(t)
+      await f.voice.start("test-offer", newThread ? [] : history, newThread, providerId)
+      await f.voice.close()
+      const { prompt } = f.requests().find(message => message.method === "thread/realtime/start").params
+      assert.ok(prompt.includes("then tap Send to " + name + "."))
+      assert.equal(prompt.includes("Sending starts a new " + name + " thread"), newThread)
+      assert.equal(prompt.includes("That agent is " + name + "."), providerId !== "codex")
+      assert.equal(prompt.includes("came from that agent, not from you"), providerId !== "codex" && !newThread)
+      assert.doesNotMatch(prompt, /Gemini/)
+      if (providerId !== "codex") assert.doesNotMatch(prompt, /Send to Codex|new Codex thread/)
+    }
+  }
 })

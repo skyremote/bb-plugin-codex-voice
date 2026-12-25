@@ -1,6 +1,6 @@
 import type { useRpc } from "@get-bb/plugin-sdk/app"
 import type { rpcContract } from "../server.ts"
-import { codeOf, VoiceError, type Caption, type Handle, type Problem } from "./shared.ts"
+import { codeOf, VoiceError, type Caption, type Handle, type Problem, type ProviderId, type Target } from "./shared.ts"
 
 type Rpc = ReturnType<typeof useRpc<typeof rpcContract>>
 export interface CallState {
@@ -41,6 +41,7 @@ function microphoneProblem(e: unknown) {
 export class BrowserCall {
   private rpc: Rpc
   private threadId: Handle["threadId"]
+  private providerId: ProviderId
   private update: (state: CallState) => void
   private state = initial
   private handle?: Handle
@@ -54,9 +55,10 @@ export class BrowserCall {
   private dropped?: ReturnType<typeof setTimeout>
   private heartbeat?: ReturnType<typeof setTimeout>
 
-  constructor(rpc: Rpc, threadId: Handle["threadId"], update: (state: CallState) => void) {
+  constructor(rpc: Rpc, target: Target, update: (state: CallState) => void) {
     this.rpc = rpc
-    this.threadId = threadId
+    this.threadId = target.threadId
+    this.providerId = target.providerId
     this.update = update
   }
 
@@ -132,7 +134,7 @@ export class BrowserCall {
       if (!offer.sdp) throw new VoiceError("realtime")
       const handle = this.handle = { threadId: this.threadId, sessionId: crypto.randomUUID() }
       this.refreshLease()
-      const result = await this.rpc.call("begin", { ...handle, offer: offer.sdp })
+      const result = await this.rpc.call("begin", { ...handle, providerId: this.providerId, offer: offer.sdp })
       if (result.error) throw new VoiceError(result.error)
       this.hasBegun = true
       if (this.ended) { this.hangUp(); return }

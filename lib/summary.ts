@@ -3,7 +3,7 @@ import { checkThread } from "./context.ts"
 import { CodexStdio, rpcError, startIsolatedThread, toolStarted } from "./stdio.ts"
 import {
   codeOf, LEASE_MS, MAX_SUMMARY_INPUT, MAX_SUMMARY_OUTPUT, VoiceError,
-  type Speech, type SummaryHandle, type SummaryResult,
+  type ProviderId, type Speech, type SummaryHandle, type SummaryResult,
 } from "./shared.ts"
 
 const directions = [
@@ -85,6 +85,7 @@ export async function summarise(turns: Speech[], signal: AbortSignal): Promise<s
 
 type Job = {
   id: string
+  providerId: ProviderId
   controller: AbortController
   result: Promise<SummaryResult>
   expires: number
@@ -104,14 +105,14 @@ export class SummaryJobs {
     this.run = run
   }
 
-  async start(handle: SummaryHandle, turns: Speech[]): Promise<SummaryResult> {
+  async start(handle: SummaryHandle, providerId: ProviderId, turns: Speech[]): Promise<SummaryResult> {
     const { threadId, jobId } = handle
     if (this.disposed) return { status: "failed", error: "summary" }
     if (this.jobs.has(threadId)) return { status: "failed", error: "summaryBusy" }
     const controller = new AbortController()
     const result = (async (): Promise<SummaryResult> => {
       try {
-        if (threadId !== null) checkThread(await this.threads.get({ threadId }), threadId)
+        if (threadId !== null) checkThread(await this.threads.get({ threadId }), threadId, providerId)
         if (controller.signal.aborted) throw new VoiceError("summary")
         const text = await this.run(turns, controller.signal)
         return { status: "ready", text }
@@ -120,7 +121,7 @@ export class SummaryJobs {
         return { status: "failed", error: ["account", "thread", "limit", "summaryLong"].includes(code) ? code : "summary" }
       }
     })()
-    this.jobs.set(threadId, { id: jobId, controller, result, expires: Date.now() + LEASE_MS })
+    this.jobs.set(threadId, { id: jobId, providerId, controller, result, expires: Date.now() + LEASE_MS })
     return { status: "running" }
   }
 
@@ -144,6 +145,11 @@ export class SummaryJobs {
 
   cancel(handle: SummaryHandle) {
     if (this.jobs.get(handle.threadId)?.id === handle.jobId) this.closeThread(handle.threadId)
+  }
+
+  events(thread: { id: string; providerId: string }) {
+    const job = this.jobs.get(thread.id)
+    if (job && job.providerId !== thread.providerId) this.closeThread(thread.id)
   }
 
   closeThread(threadId: SummaryHandle["threadId"]) {

@@ -1,12 +1,12 @@
 # Codex Voice for BB
 
-Talk through a problem in BB and choose what goes into the chat. Start a thread by voice or ask about the work already in progress. This community plugin by NavAIgate uses the native Codex app server and the ChatGPT sign-in on your BB host. It needs no separate API key or speech service.
+Talk through a problem in BB and choose what goes into the chat. Start a thread by voice or ask about the work already in progress. It works with Codex, Claude Code and Google Antigravity chats. Antigravity is where BB runs Gemini, and it can run other models too. This community plugin by NavAIgate uses the native Codex app server and the ChatGPT sign-in on your BB host. It needs no separate API key or speech service. The voice is always Codex. Your chat stays with the provider you picked.
 
 ![Codex Voice after a discussion about a calendar review](./screenshots/call.png)
 
 ## Install
 
-Use BB 0.52 or later. On the machine running the BB server, install a compatible Codex CLI and sign in with ChatGPT. Check `codex --version` and `codex login status` there. Your account needs access to native realtime voice. The protocol is experimental. Testing used Codex CLI 0.177.1 on macOS. Remote browsers need HTTPS, WebRTC and microphone permission.
+Use BB 0.52 or later. On the machine running the BB server, install a compatible Codex CLI and sign in with ChatGPT. Check `codex --version` and `codex login status` there. Codex is needed for Claude Code and Antigravity chats too. Your account needs access to native realtime voice. The protocol is experimental. Testing used Codex CLI 0.177.1 on macOS. Remote browsers need HTTPS, WebRTC and microphone permission.
 
 **BB Community** — Once the listing is available, search for **Codex Voice** in BB’s Community plugins or run `bb plugin install codex-voice@bb-community`. Check the publisher and source before confirming. Community plugins run with the host's permissions.
 
@@ -21,16 +21,16 @@ Keep that folder in place while BB uses the local plugin. Use one installation s
 
 ## Using the control
 
-1. Open **New thread** and select **Codex**, or open an existing Codex chat. Press **Codex Voice** above the composer and allow the microphone on the device running the browser.
+1. Open **New thread** and select **Codex**, **Claude Code** or **Google Antigravity**, or open an existing chat with one of them. In Claude Code and Antigravity chats, the control says what OpenAI will receive before you start. Press **Codex Voice** above the composer and allow the microphone on the device running the browser.
 2. Wait for **Listening**, then speak. Use **Mute** to pause microphone input and **End call** to release it. Leave the tab in the foreground. Hiding the page, switching away from this thread or changing the provider ends the call.
-3. Pick one of the actions below once speech has been transcribed. In **New thread**, the first send starts the thread with your selected project, environment, model and permissions and ends the call. While Codex is working in an existing chat, BB can add the message to the current turn or queue it. A sent or queued receipt confirms BB accepted it. If delivery is uncertain, check the thread and draft before retrying.
+3. Pick one of the actions below once speech has been transcribed. In **New thread**, the first send starts the thread with your selected project, environment, model and permissions and ends the call. While the agent is working in an existing chat, BB can add the message to the current turn or queue it. An agent that cannot take a message mid-turn gets it when that turn ends. A sent or queued receipt confirms BB accepted it. If delivery is uncertain, check the thread and draft before retrying.
 
 | Action | What BB receives |
 | --- | --- |
-| **Send full transcript** | All completed turns of this voice call in order, labelled You and Codex. Tap **Transcript** to preview the exact message. |
+| **Send full transcript** | All completed turns of this voice call in order, labelled You and Codex. Codex is the voice you spoke to, in every chat. Tap **Transcript** to preview the exact message. |
 | **Summarise and send** | A short recap from a separate read-only Codex agent. Only the recap is posted. You can cancel while it is being generated. |
 | **Send last request** | Just the latest completed thing you said. |
-| **Edit request** | A separate editable copy. Press **Send to Codex** to submit it. Tick **Include the conversation for context** to preview and include the other completed voice lines from when the editor opened. |
+| **Edit request** | A separate editable copy. Press **Send to Codex**, **Send to Claude Code** or **Send to Antigravity** to submit it. Tick **Include the conversation for context** to preview and include the other completed voice lines from when the editor opened. |
 
 The full transcript and summary use the completed turns at the moment you tap. You can finish a partial request yourself in the editor. **Include the conversation for context** adds the other completed turns from this call only.
 
@@ -40,9 +40,10 @@ The full transcript and summary use the completed turns at the moment you tap. Y
 
 ## Scope and data flow
 
-- Select Codex in the composer. For an existing thread, the underlying provider must also be Codex. The plugin opens an ephemeral, read-only Codex voice session in an empty temporary directory. It never resumes the working thread as a second writer.
+- Voice supports BB's `codex`, `claude-code` and `acp-antigravity` providers and stays hidden for all others. In an existing thread, the composer's picker must match the thread's own provider. Each call and summary is tied to one chat and one provider. The server checks an existing chat's provider before it reads any messages, and again on each update. A change of provider ends the call, even between two supported ones. In New thread there is no chat to check yet, so the browser checks the picker again before it sends. The plugin opens an ephemeral, read-only Codex voice session in an empty temporary directory. It never resumes the working thread as a second writer.
 - New thread starts without a timeline, working directory context or unsent draft. Starting or ending a call alone creates no BB thread. One New thread call can run at a time per host. Changing projects or providers closes the panel and cancels pending summaries.
-- The server reads this thread’s recent BB timeline. It includes visible user and assistant text, including previous progress messages folded under completed turns. It skips work rows, tool results, system prompts, agent-to-agent inputs, attachments, other threads and unsent drafts. Code blocks and common credential patterns are filtered on a best-effort basis. Ordinary chat text still goes to Codex.
+- Starting a call shares your voice with OpenAI. In an existing chat it also shares recent visible messages, and new ones until the call ends. In a Claude Code or Antigravity chat, that means OpenAI receives messages you wrote for another provider and that agent’s replies. Only the messages you choose to send go to Claude Code or Antigravity.
+- The server reads this thread’s recent BB timeline. It includes visible user and assistant text, including previous progress messages folded under completed turns. It skips work rows, tool results, system prompts, agent-to-agent inputs, attachments, other threads and unsent drafts. Code blocks and common credential patterns are filtered on a best-effort basis. Ordinary chat text still goes to Codex. Replies from subagents are skipped.
 - The initial window is at most 24 timeline segments, 40 messages, 5,000 UTF-8 bytes per message and 20,000 bytes total. Older material may fall outside it. New visible messages from the same chat update the call. Voice does not see your screen or automatically read the project files.
 - The browser negotiates audio directly with Codex over WebRTC. BB’s plugin RPC carries signalling and text, scoped by a random call ID and the thread ID when there is one. The plugin keeps the call in memory. OpenAI processes the call and the supplied text. Your account limits and retention settings apply. Messages you add to a draft or send are handled by BB as normal.
 - Codex realtime V3 can delegate questions to its native reasoning model. Both sides receive the recent text. Only the newly created ephemeral thread receives injected history. Tool access, configured MCP servers, apps, hooks and shell access are disabled in that session. Execution in the working thread uses the user’s normal BB settings.
@@ -64,4 +65,4 @@ bb plugin install .
 
 For subsequent changes, run `npm run check` and `bb plugin reload codex-voice`. Reloading the plugin ends its calls. To disable it, use BB’s Plugins settings. No changes to the bundled Codex provider or other voice controls are required.
 
-The automated tests use the public BB plugin harness, simulated microphone streams and protocol doubles. They never use the live account. A live acceptance check also needs a signed-in host. In a test chat, give Codex a distinctive word, start a call, ask for the word without repeating it, then ask a follow-up about a new text message. Check the actual audio, transcript, mute, hang-up and navigation cleanup. For an isolated send check, intercept the BB thread send request before delivery. Verify the thread, mode and exact text of the latest request, the edited request with optional context, the full transcript and the summary. Check the summary with a correction and an unresolved decision. Repeat the test after hang-up. Confirm an existing draft is preserved on success and failure.
+The automated tests use the public BB plugin harness, simulated microphone streams and protocol doubles. They never use the live account. A live acceptance check also needs a signed-in host. In a test chat for each provider, give the agent a distinctive word, start a call, ask for the word without repeating it, then ask a follow-up about a new text message. Check the actual audio, transcript, mute, hang-up and navigation cleanup. For an isolated send check, intercept the BB thread send request before delivery. Verify the thread, mode and exact text of the latest request, the edited request with optional context, the full transcript and the summary. Check the summary with a correction and an unresolved decision. Repeat the test after hang-up. Confirm an existing draft is preserved on success and failure.

@@ -40,6 +40,7 @@
   background: var(--card); box-shadow: var(--shadow-sm, none);
 }
 .bb-codex-voice .cv-start span { margin-left: auto; font-weight: 400; color: var(--muted-foreground); }
+.bb-codex-voice .cv-disclosure { padding: 4px 12px 0; overflow-wrap: anywhere; }
 .bb-codex-voice .cv-start svg { width: 17px; height: 17px; }
 .bb-codex-voice.cv-panel {
   background: var(--card); border: 1px solid var(--cv-line); border-radius: 14px;

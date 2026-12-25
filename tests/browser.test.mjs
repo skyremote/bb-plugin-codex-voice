@@ -5,6 +5,8 @@ import { BrowserCall } from "../lib/browser.ts"
 import { addToDraft, discussion, sendRequest } from "../lib/handoff.ts"
 
 const threadId = "thr_example"
+const target = { threadId, providerId: "codex" }
+const fresh = { threadId: null, providerId: "codex" }
 const line = { id: 1, final: true, role: "user", text: "Summarise the project." }
 function composer() {
   return {
@@ -23,12 +25,12 @@ function sender(delivery = "sent") {
 
 test("send the confirmed request straight to the current thread without submitting its composer", async () => {
   const c = composer(), api = sender()
-  assert.equal(await sendRequest(api, c, threadId, line), "sent")
+  assert.equal(await sendRequest(api, c, target, line), "sent")
   assert.deepEqual(api.calls, [{ threadId, mode: "steer-if-supported",
     input: [{ type: "text", mentions: [], text: line.text }] }])
   assert.deepEqual(c.sent, [])
   for (const bad of [{ ...line, final: false }, { ...line, role: "assistant" }, { ...line, text: "" }]) {
-    await assert.rejects(() => sendRequest(api, c, threadId, bad))
+    await assert.rejects(() => sendRequest(api, c, target, bad))
   }
   assert.equal(api.calls.length, 1)
 })
@@ -37,7 +39,7 @@ test("existing drafts, uploads and busy composers remain untouched during direct
   for (const patch of [{ text: "Keep me" }, { attachmentCount: 1 }, { isSubmitting: true }]) {
     const c = Object.assign(composer(), patch), api = sender("queued")
     const previous = c.text
-    assert.equal(await sendRequest(api, c, threadId, line), "queued")
+    assert.equal(await sendRequest(api, c, target, line), "queued")
     assert.equal(api.calls.length, 1)
     assert.equal(c.sent.length, 0)
     assert.equal(c.text, previous)
@@ -48,7 +50,7 @@ test("existing drafts, uploads and busy composers remain untouched during direct
 test("switching threads or changing provider prevents sending", async () => {
   for (const patch of [{ selection: { providerId: "claude-code" } }, { scope: { kind: "thread", threadId: "thr_different" } }]) {
     const c = Object.assign(composer(), patch), api = sender()
-    await assert.rejects(() => sendRequest(api, c, threadId, line))
+    await assert.rejects(() => sendRequest(api, c, target, line))
     assert.equal(api.calls.length, 0)
   }
 })
@@ -58,7 +60,7 @@ test("the optional draft uses only selected context, keeps unsent text and exclu
   c.text = "Keep this draft"
   const context = discussion([line, { id: 2, role: "assistant", text: "I can help.", final: true },
     { id: 3, role: "user", text: "Partial", final: false }], line)
-  addToDraft(c, threadId, line, context)
+  addToDraft(c, target, line, context)
   assert.match(c.text, /^Keep this draft[\s\S]+Voice conversation for context/)
   assert.match(c.text, /Codex — I can help.[\s\S]+My request[\s\S]+Summarise the project./)
   assert.doesNotMatch(c.text, /Partial/)
@@ -69,7 +71,7 @@ test("do not retry an uncertain delivery or fall back to mutating the draft", as
   const c = composer(), api = sender()
   c.text = "Keep this"
   api.send = async () => { api.calls.push("send"); throw Error("offline") }
-  await assert.rejects(() => sendRequest(api, c, threadId, line))
+  await assert.rejects(() => sendRequest(api, c, target, line))
   assert.equal(api.calls.length, 1)
   assert.equal(c.text, "Keep this")
 })
@@ -111,7 +113,7 @@ function harness(t, opts = {}) {
       return new Promise(resolve => { resumeRead = () => resolve({ phase: "closed" }) })
     },
   }
-  const call = new BrowserCall(rpc, threadId, state => states.push(state))
+  const call = new BrowserCall(rpc, target, state => states.push(state))
   t.after(() => call.stop())
   return { call, track, stream, channel, states, methods, peers, window, document }
 }
@@ -148,7 +150,7 @@ test("permission denial and late permission after cancellation never start a con
   assert.deepEqual(h.methods, [])
   const states = []
   navigator.mediaDevices.getUserMedia = async () => { throw { name: "NotAllowedError" } }
-  await new BrowserCall({}, threadId, state => states.push(state)).start()
+  await new BrowserCall({}, target, state => states.push(state)).start()
   assert.equal(states.at(-1).error, "permission")
 })
 
@@ -187,7 +189,7 @@ function freshComposer() {
 
 test("New thread waits for BB to enable submission and submits the exact request once", async () => {
   const c = freshComposer(), api = sender()
-  const pending = sendRequest(api, c, null, line)
+  const pending = sendRequest(api, c, fresh, line)
   assert.equal(c.draft.text, line.text)
   assert.deepEqual(c.sent, [])
   c.isSubmittingBlocked = false
@@ -200,7 +202,7 @@ test("a change or cancellation while BB enables its send button prevents the fir
   for (const change of ["provider", "draft", "file", "other send", "unmount", "picker"]) {
     const c = freshComposer(), api = sender()
     const controller = new AbortController()
-    const pending = sendRequest(api, c, null, line, "", controller.signal)
+    const pending = sendRequest(api, c, fresh, line, "", controller.signal)
     if (change === "provider") c.selection = { providerId: "claude-code" }
     if (change === "draft") c.replace(() => ({ text: "Other" }))
     if (change === "file") c.attachmentCount++
@@ -218,8 +220,28 @@ test("a failed native creation request is never retried", async () => {
   const c = freshComposer(), api = sender()
   c.isSubmittingBlocked = false
   c.submit = async () => { c.sent.push(c.text); throw new Error("failed") }
-  await assert.rejects(() => sendRequest(api, c, null, line), { code: "firstMessage" })
+  await assert.rejects(() => sendRequest(api, c, fresh, line), { code: "firstMessage" })
   assert.deepEqual(c.sent, [line.text])
   assert.deepEqual(api.calls, [])
   assert.equal(c.text, line.text)
+})
+
+test("the picker must match the call's own provider on every send and draft change", async () => {
+  const ids = ["codex", "claude-code", "acp-antigravity"]
+  for (const providerId of ids) {
+    for (const picked of [...ids, "acp-opencode"].filter(id => id !== providerId)) {
+      for (const make of [composer, freshComposer]) {
+        const c = Object.assign(make(), { selection: { providerId: picked } }), api = sender()
+        c.insert = c.replace = () => assert.fail("the draft must not change")
+        const wrong = { threadId: make === composer ? threadId : null, providerId }
+        await assert.rejects(() => sendRequest(api, c, wrong, line), { code: "thread" })
+        assert.throws(() => addToDraft(c, wrong, line), { code: "thread" })
+        assert.deepEqual(api.calls, [])
+        assert.deepEqual(c.sent, [])
+      }
+    }
+    const c = Object.assign(composer(), { selection: { providerId } }), api = sender()
+    await sendRequest(api, c, { threadId, providerId }, line)
+    assert.equal(api.calls[0].threadId, threadId)
+  }
 })

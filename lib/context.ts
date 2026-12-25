@@ -1,5 +1,5 @@
 import type { BbPluginApi } from "@get-bb/plugin-sdk"
-import { VoiceError, type Speech } from "./shared.ts"
+import { VoiceError, type ProviderId, type Speech } from "./shared.ts"
 
 type Threads = BbPluginApi["sdk"]["threads"]
 type Timeline = Awaited<ReturnType<Threads["timeline"]>>
@@ -13,8 +13,9 @@ export const MAX_BYTES = 20_000
 export const MAX_ITEMS = 40
 const ITEM_BYTES = 5_000
 
-export function checkThread(thread: Thread, expected: string) {
-  if (thread.id !== expected || thread.providerId !== "codex" ||
+export function checkThread(thread: Thread, expected: string, providerId: ProviderId) {
+  // Compare with the provider this call started on. Another supported provider is still a mismatch.
+  if (thread.id !== expected || thread.providerId !== providerId ||
       thread.archivedAt != null || thread.deletedAt != null) {
     throw new VoiceError("thread")
   }
@@ -75,8 +76,8 @@ export function selectContext(rows: Row[], threadId: string, since = 0): Context
   return result.sort((a, b) => a.seq - b.seq)
 }
 
-export async function readContext(threads: Threads, threadId: string, since = 0) {
-  checkThread(await threads.get({ threadId }), threadId)
+export async function readContext(threads: Threads, threadId: string, providerId: ProviderId, since = 0) {
+  checkThread(await threads.get({ threadId }), threadId, providerId)
   const first = await threads.timeline({
     threadId, segmentLimit: since ? 4 : 24, includeNestedRows: !since, deferContent: true,
   })
