@@ -10,10 +10,12 @@ The voice is always Codex. Messages you send go to the agent in your chat. Antig
 
 On a blank New thread screen, sending creates the thread and ends the call. If the box already contains a draft or files, you can add to it and review everything before pressing Send. In an existing chat, a voice message leaves your draft alone.
 
-**End call** releases your microphone. You can still send until you choose **Done**, start another call or leave the chat.
+**End call** releases your microphone immediately. Wait for **Finishing transcript…** to disappear, then check your last request. After a connection issue, the panel asks you to review the transcript before sending. You can still send until you choose **Done**, start another call or leave the chat.
 
 ## Requirements and privacy
 
 Use BB 0.52 or later with a compatible Codex CLI signed in to ChatGPT on the BB host. Native realtime voice is experimental. You need account access, a microphone and WebRTC. Use HTTPS for remote access. Tested with Codex CLI 0.177.1 on macOS.
 
-OpenAI processes the call and visible chat text, both recent messages and new ones during the call. This includes replies from Claude Code or Antigravity in those chats. The control says so before you start. New thread starts without chat history. Voice and summaries can count towards account limits. The plugin needs no separate API key or speech service. BB runs messages you send with your selected permissions.
+OpenAI processes your voice. Existing chats share recent and new messages by default, including replies from Claude Code or Antigravity. For sensitive chats, uncheck **Share recent and new chat messages with Codex Voice** before starting. The plugin then skips the chat history and live updates. New thread always starts without chat history.
+
+Voice and summaries can count towards account limits. The plugin needs no separate API key or speech service. BB runs messages you send with your selected permissions.

@@ -102,20 +102,25 @@ function harness(t, opts = {}) {
     Object.defineProperty(globalThis, key, { value, configurable: true })
     t.after(() => previous ? Object.defineProperty(globalThis, key, previous) : delete globalThis[key])
   }
-  const states = [], methods = []
+  const states = [], methods = [], requests = []
   let resumeRead = () => {}
   const rpc = {
     async call(method, args) {
       methods.push(method)
+      requests.push(args)
       if (method === "begin") return opts.begin?.() ?? {}
-      if (method === "end") { resumeRead(); return null }
+      if (method === "end") {
+        resumeRead()
+        return opts.end ? opts.end() : { phase: "closed", revision: 2, captions: [] }
+      }
       if (args.revision < 0) return { phase: "ready", revision: 1, captions: [line], sdp: "answer", contextCount: 4 }
-      return new Promise(resolve => { resumeRead = () => resolve({ phase: "closed" }) })
+      if (opts.read) return opts.read(args)
+      return new Promise(resolve => { resumeRead = () => resolve({ phase: "closed", revision: 2, captions: [] }) })
     },
   }
   const call = new BrowserCall(rpc, target, state => states.push(state))
   t.after(() => call.stop())
-  return { call, track, stream, channel, states, methods, peers, window, document }
+  return { call, track, stream, channel, states, methods, requests, peers, window, document }
 }
 
 test("no microphone before a click, live mute, immediate release on leaving, no automatic submission", async t => {
@@ -161,9 +166,63 @@ test("cancel while BB accepts the call cleans up even when the acknowledgement a
   await tick()
   h.call.stop()
   assert.equal(h.track.readyState, "ended")
+  assert.deepEqual(h.methods, ["begin", "end"])
   accept({})
   await running
-  assert.deepEqual(h.methods, ["begin", "end"])
+  assert.deepEqual(h.methods, ["begin", "end", "end"])
+  for (const request of h.requests.slice(1)) assert.deepEqual(request, { threadId, sessionId: h.requests[0].sessionId })
+})
+
+test("lost end and an expired in-flight read flag the transcript for review", async t => {
+  const pending = Promise.withResolvers()
+  const h = harness(t, {
+    read: () => pending.promise,
+    end: () => { pending.resolve({ phase: "closed", revision: 0, captions: [], error: "expired" }); return null },
+  })
+  const running = h.call.start()
+  await tick()
+  h.call.stop()
+  await running
+  assert.equal(h.states.at(-1).error, "transcriptIncomplete")
+  assert.deepEqual(h.states.at(-1).captions, [line])
+})
+
+test("the browser drains the last batch, preserving final corrections exactly once", async t => {
+  const waiting = Promise.withResolvers()
+  const last = { ...line, id: 2, text: "Friday instead" }
+  const tail = { ...last, id: 3, role: "assistant", text: "Understood" }
+  const h = harness(t, {
+    end: () => {
+      waiting.resolve({ phase: "ready", revision: 2, captions: [last] })
+      return { phase: "closed", revision: 3, captions: [last], more: true }
+    },
+    read: args => args.revision === 1 ? waiting.promise : { phase: "closed", revision: 4, captions: [tail] },
+  })
+  const running = h.call.start()
+  await tick()
+  h.call.stop()
+  await running
+  assert.equal(h.states.at(-1).phase, "ended")
+  assert.equal(h.states.at(-1).error, undefined)
+  assert.deepEqual(h.states.at(-1).captions, [line, last, tail])
+  assert.equal(h.requests.at(-1).revision, 3)
+})
+
+test("a missing in-flight reply cannot keep sending blocked or change a reviewed transcript later", async t => {
+  const pending = Promise.withResolvers()
+  const h = harness(t, { read: () => pending.promise })
+  const running = h.call.start()
+  await tick()
+  const finished = h.call.stop()
+  assert.equal(h.track.readyState, "ended")
+  await finished
+  const closed = h.states.at(-1)
+  assert.equal(closed.phase, "ended")
+  assert.equal(closed.error, "transcriptIncomplete")
+  pending.resolve({ phase: "ready", revision: 3, captions: [{ ...line, id: 2, text: "late" }] })
+  await running
+  assert.equal(h.states.at(-1), closed)
+  assert.deepEqual(closed.captions, [line])
 })
 
 test("a rejected second call stops its microphone and leaves the existing call alone", async t => {
@@ -172,6 +231,15 @@ test("a rejected second call stops its microphone and leaves the existing call a
   assert.equal(h.states.at(-1).error, "busy")
   assert.equal(h.track.readyState, "ended")
   assert.deepEqual(h.methods, ["begin"])
+})
+
+test("lost begin acknowledgement closes only the attempted session", async t => {
+  const h = harness(t, { begin() { throw new Error("response lost") } })
+  await h.call.start()
+  assert.equal(h.track.readyState, "ended")
+  assert.equal(h.states.at(-1).error, "network")
+  assert.deepEqual(h.methods, ["begin", "end"])
+  assert.deepEqual(h.requests[1], { threadId, sessionId: h.requests[0].sessionId })
 })
 
 function freshComposer() {

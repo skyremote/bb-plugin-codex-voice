@@ -85,6 +85,87 @@ test("a second tab cannot take over, read or close the first session", async () 
   assert.equal(stopped.length, 1)
 })
 
+test("a disconnect wakes the pending read with the last completed correction", async t => {
+  const { calls, events } = setup()
+  t.after(() => calls.dispose())
+  calls.begin(handle, "codex", offer)
+  await tick()
+  const ready = await calls.read(handle, -1, false)
+  const waiting = calls.read(handle, ready.revision, true)
+  events[0].caption("user", "Friday instead of Monday", true)
+  events[0].fail(new VoiceError("disconnected"))
+  const last = await waiting
+  assert.equal(last.phase, "closed")
+  assert.equal(last.error, "disconnected")
+  assert.deepEqual(last.captions.map(c => c.text), ["Friday instead of Monday"])
+  assert.deepEqual((await calls.read(other, -1, true)).captions, [])
+})
+
+test("hang-up returns unacknowledged lines in bounded batches even with a read in flight", async t => {
+  const { calls, events } = setup()
+  t.after(() => calls.dispose())
+  calls.begin(handle, "codex", offer)
+  await tick()
+  events[0].caption("user", "already read", true)
+  const ready = await calls.read(handle, -1, false)
+  const waiting = calls.read(handle, ready.revision, true)
+  const expected = Array.from({ length: 2 * MAX_LINES + 1 }, (_, i) => "Line " + i)
+  for (const text of expected) events[0].caption("user", text, true)
+  let batch = await calls.end(handle)
+  let received = (await waiting).captions
+  for (let i = 0; i < 5; i++) {
+    assert.equal(batch.phase, "closed")
+    assert.ok(batch.captions.length <= MAX_LINES)
+    received = mergeCaptions(received, batch.captions)
+    if (!batch.more) break
+    batch = await calls.read(handle, batch.revision, true)
+  }
+  assert.deepEqual(received.map(c => c.text), expected)
+  calls.sweep(Date.now() + 16_000)
+  assert.equal((await calls.read(handle, -1, true)).error, "expired")
+})
+
+test("clearing context closes the current session before new chat text can reach it", async t => {
+  let page = { rows: [row(1)], maxSeq: 1 }
+  const { calls, events, updates, stopped } = setup({ timeline: async () => page })
+  t.after(() => calls.dispose())
+  calls.begin(handle, "codex", offer)
+  await tick()
+  events[0].caption("user", "old context", true)
+  page = { rows: [row(3, "new context")], maxSeq: 3, contextBoundarySeq: 2 }
+  calls.events(thread, 3)
+  await tick()
+  const result = await calls.read(handle, -1, true)
+  assert.equal(result.error, "contextCleared")
+  assert.deepEqual(result.captions, [])
+  assert.deepEqual(updates, [])
+  assert.equal(stopped.length, 1)
+})
+
+test("a call without chat access validates its provider but never reads the timeline", async t => {
+  let lookups = 0, pages = 0
+  const { calls, started, updates, stopped } = setup({
+    get: async () => { lookups++; return thread },
+    timeline: async () => { pages++; throw Error("unexpected access") },
+  })
+  t.after(() => calls.dispose())
+  calls.begin(handle, "codex", offer, false)
+  await tick()
+  calls.events(thread, 2)
+  await tick()
+  assert.equal(lookups, 1)
+  assert.equal(pages, 0)
+  assert.deepEqual(started, [{ sdp: offer, history: [], newThread: false, providerId: "codex" }])
+  assert.deepEqual(updates, [])
+  calls.events({ ...thread, providerId: "claude-code" }, 3)
+  await tick()
+  assert.equal(stopped.length, 1)
+  calls.begin(other, "claude-code", offer, false)
+  await tick()
+  assert.equal((await calls.read(other, -1, false)).error, "thread")
+  assert.equal(started.length, 1)
+})
+
 test("a call longer than the old window keeps every completed turn in order through bursts and retries", async () => {
   const { calls, events } = setup()
   calls.begin(handle, "codex", offer)
@@ -128,6 +209,21 @@ test("sync serialises BB updates and ignores other threads, work rows and repeat
   await tick(); await tick(); await tick()
   assert.deepEqual(updates, [{ role: "user", text: "second" }, { role: "assistant", text: "fourth" }])
   await calls.dispose()
+})
+
+test("a delayed timeline snapshot never skips ahead to the event's target sequence", async t => {
+  let count = 0
+  const { calls, updates } = setup({ timeline: async () => ++count < 3
+    ? { rows: [row(1)], maxSeq: 1 }
+    : { rows: [row(1), row(2, "caught up")], maxSeq: 2 } })
+  t.after(() => calls.dispose())
+  calls.begin(handle, "codex", offer)
+  await tick()
+  const ready = await calls.read(handle, -1, false)
+  calls.events(thread, 2)
+  const updated = await calls.read(handle, ready.revision, true)
+  assert.equal(updated.contextCount, 2)
+  assert.deepEqual(updates, [{ role: "user", text: "caught up" }])
 })
 
 test("cancel while reading history never opens a late native session", async () => {
@@ -182,7 +278,8 @@ test("BB wire schemas reject forged context, invalid identifiers and oversized o
     const rpc = (name, args) => harness.behavior.callRpc(name, args)
     assert.equal((await rpc("read", { ...handle, revision: -1, answered: false })).error, "expired")
     for (const changes of [{ initialItems: [] }, { sessionId: "short" }, { threadId: "../other" }, { offer: "x".repeat(90_000) },
-      { providerId: "acp-opencode" }, { providerId: "gemini" }, { providerId: null }, { providerId: undefined }]) {
+      { providerId: "acp-opencode" }, { providerId: "gemini" }, { providerId: null }, { providerId: undefined },
+      { includeContext: "false" }]) {
       await assert.rejects(() => rpc("begin", { ...handle, providerId: "codex", offer, ...changes }))
     }
     for (const providerId of providerIds) {

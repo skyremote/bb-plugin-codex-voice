@@ -50,6 +50,8 @@ function VoicePanel({ threadId, providerId }: Target) {
   const composer = useComposer()
   const call = useRef<BrowserCall | null>(null)
   const [state, setState] = useState<CallState>(initial)
+  const [includeContext, setIncludeContext] = useState(threadId !== null)
+  const [reviewed, setReviewed] = useState(false)
   const [expanded, setExpanded] = useState(false)
   const [sent, setSent] = useState<{ id: number; delivery: "sent" | "queued" }>()
   const [receipts, setReceipts] = useState<Partial<Record<Share, Receipt>>>({})
@@ -65,7 +67,9 @@ function VoicePanel({ threadId, providerId }: Target) {
   const first = threadId === null
   const started = first && !!(sent || receipts.transcript || receipts.summary)
   const draftMode = first && !started && hasDraft(composer)
-  const unavailable = busy || started || (first && composer.isSubmitting)
+  const finishing = state.phase === "finishing"
+  const needsReview = !reviewed && state.phase === "ended" && state.captions.length > 0 && !!state.error
+  const unavailable = busy || started || finishing || needsReview || (first && composer.isSubmitting)
   const [added, setAdded] = useState(false)
   const [actionError, setActionError] = useState<Problem>()
   const log = useRef<HTMLDivElement>(null)
@@ -100,6 +104,7 @@ function VoicePanel({ threadId, providerId }: Target) {
   const start = () => {
     if (busy || (call.current && !ended)) return
     setSent(undefined)
+    setReviewed(false)
     setReceipts({})
     setNotice(undefined)
     setSummary(undefined)
@@ -110,10 +115,18 @@ function VoicePanel({ threadId, providerId }: Target) {
     setExpanded(false)
     stick.current = true
     const next = new BrowserCall(rpc, target, value => {
-      if (call.current === next) setState(value)
+      if (call.current !== next) return
+      if (value.error === "contextCleared" || value.error === "thread") {
+        background.current?.abort()
+        setEdit(undefined)
+        setSummary(undefined)
+        setShareError(undefined)
+        setActionError(undefined)
+      }
+      setState(value)
     })
     call.current = next
-    void next.start()
+    void next.start(includeContext)
   }
   const share = async (mode: Share) => {
     if (!snapshot.hasUser || unavailable || sending.current || receipts[mode]?.key === snapshot.key) return
@@ -205,20 +218,23 @@ function VoicePanel({ threadId, providerId }: Target) {
     return <div className="bb-codex-voice">
       <button type="button" className="cv-start" onClick={start} aria-label="Start Codex Voice"
         aria-describedby={providerId === "codex" ? undefined : disclosure}
-        title={first ? "Talk to Codex before sending your first message. Uses your ChatGPT sign-in." :
+        title={!includeContext ? "Talk to Codex without sharing chat history. Uses your ChatGPT sign-in." :
           "Talk to Codex with the recent messages in this chat. Uses your ChatGPT sign-in."}>
-        <Wave/><strong>Codex Voice</strong><span>{first ? "Start by voice" : "Talk about this chat"}</span>
+        <Wave/><strong>Codex Voice</strong><span>{first ? "Start by voice" : includeContext ? "Talk about this chat" : "Voice only"}</span>
       </button>
-      {/* Codex chats already go to OpenAI. For the others, say so before the first tap. */}
+      {!first && <label className="cv-include cv-help">
+        <input type="checkbox" checked={includeContext} onChange={event => setIncludeContext(event.target.checked)} />
+        Share recent and new chat messages with Codex Voice
+      </label>}
       {providerId !== "codex" && <div className="cv-help cv-disclosure" id={disclosure}>
-        {first ? `A call shares your voice with OpenAI. Only what you send goes to ${agent}.` :
+        {!includeContext ? `A call shares your voice with OpenAI. Only what you send goes to ${agent}.` :
           `A call shares your voice and this chat's recent and new messages with OpenAI, including ${agent} replies.`}
       </div>}
     </div>
   }
 
   const speaking = state.captions.some(line => line.role === "assistant" && !line.final)
-  const title = ended ? "Call ended" : state.phase === "permission" ? "Waiting for microphone" :
+  const title = ended ? "Call ended" : finishing ? "Finishing transcript…" : state.phase === "permission" ? "Waiting for microphone" :
     !live ? "Connecting" : state.muted ? "Muted" : speaking ? "Speaking" : state.thinking ? "Thinking" : "Listening"
   const rows = state.captions.slice(-2)
   const error = shareError ?? actionError ?? state.error
@@ -246,16 +262,21 @@ function VoicePanel({ threadId, providerId }: Target) {
           setEdit(undefined)
           setState(initial)
         }}>Done</button>
-      </> : <button type="button" className="cv-end" onClick={() => call.current?.stop()}>
+      </> : !finishing && <button type="button" className="cv-end" onClick={() => call.current?.stop()}>
         {live ? "End call" : "Cancel"}
       </button>}
     </div>
     {state.blocked && <button type="button" className="cv-primary" title={errors.playback}
       onClick={() => void call.current?.play()}>Tap to hear Codex</button>}
     {error && <div className="cv-error" role="alert">{errors[error]}</div>}
+    {needsReview && <div className="cv-help">
+      Check the last words before sending. You can edit your request if anything is missing.
+      <button type="button" onClick={() => setReviewed(true)}>I've checked the transcript</button>
+    </div>}
     {summary && shareError && <div className="cv-log cv-preview">{summary.text}</div>}
-    {!ended && !state.captions.length && <div className="cv-help">
+    {!ended && !finishing && !state.captions.length && <div className="cv-help">
       {first ? "Start talking. BB creates a thread only when you send." :
+        !includeContext ? "Voice only. Messages from this chat stay out of the call." :
         <>{live ? (state.contextCount ? "Recent messages from this chat are in context." : "Ready for your first question.") :
           "Using your ChatGPT sign-in and recent messages from this chat."}
           {" "}Speak freely. Only requests you send run in BB.</>}
@@ -304,7 +325,7 @@ function VoicePanel({ threadId, providerId }: Target) {
         {edit ? <>
           <button type="button" className="cv-quiet" disabled={working} onClick={() => setEdit(undefined)}>Back</button>
           <button type="button" className="cv-quiet" title="Append to your unsent message below"
-            disabled={working || !edit.request.text.trim() || composer.isSubmitting}
+            disabled={unavailable || !edit.request.text.trim() || composer.isSubmitting}
             onClick={() => void transfer(false)}>Add to draft</button>
         </> : !expanded && request && !delivered && <button type="button" className="cv-quiet" disabled={unavailable}
           onClick={() => setEdit({ request, context: discussion(state.captions, request), include: false })}>

@@ -68,7 +68,6 @@ function mount(t, { providerId = "codex", picker = providerId, text = "", delive
       summaryStart: payload => { summaries.push(payload); return { status: "running" } },
       summaryRead: () => ({ status: "ready", text: "A list review was requested." }),
       summaryCancel: payload => { cancelled.push(payload); return null },
-      ...agent,
       read: ({ revision }) => revision === -1 ? {
         phase: "ready", revision: 1, sdp: "answer", contextCount: 2, thinking: false,
         captions: partial ? [{ id: 1, role: "user", text: "Check the", final: false }] : [
@@ -76,8 +75,9 @@ function mount(t, { providerId = "codex", picker = providerId, text = "", delive
           { id: 2, role: "assistant", text: "I can help.", final: true },
           ...extra,
         ],
-      } : new Promise(resolve => { end = () => resolve({ phase: "closed" }) }),
-      end: () => { end(); return null },
+      } : new Promise(resolve => { end = () => resolve({ phase: "closed", revision: 2, captions: [] }) }),
+      end: () => { end(); return { phase: "closed", revision: 2, captions: [] } },
+      ...agent,
     },
   })
   t.after(() => slot.lifecycle.unmount())
@@ -131,6 +131,71 @@ test("one tap sends to a busy thread directly and leaves the BB draft alone", as
   assert.equal(track.readyState, "ended")
 })
 
+test("hang-up waits for the correction in transit before enabling any send", async t => {
+  const pending = Promise.withResolvers()
+  const closing = Promise.withResolvers()
+  const monday = { id: 1, role: "user", text: "Use Monday", final: true }
+  const friday = { id: 2, role: "user", text: "Use Friday instead", final: true }
+  const initial = { phase: "ready", revision: 1, sdp: "answer", captions: [monday], contextCount: 2, thinking: false }
+  const slot = mount(t, { providerId: "claude-code", agent: {
+    read: ({ revision }) => revision === -1 ? initial : pending.promise,
+    end: () => closing.promise,
+  } })
+  const button = name => slot.getByRole("button", { name })
+  fireEvent.click(button("Start Codex Voice"))
+  fireEvent.click(await slot.findByRole("button", { name: "End call" }))
+  assert.equal(track.readyState, "ended")
+  assert.ok(slot.getByText("Finishing transcript…"))
+  for (const action of ["Send last request", "Send full transcript", "Summarise and send", "Edit request"]) {
+    assert.ok(button(action).disabled)
+    fireEvent.click(button(action))
+  }
+  await act(async () => { closing.resolve({ phase: "closed", revision: 3, captions: [monday] }) })
+  assert.ok(button("Send last request").disabled)
+  await act(async () => { pending.resolve({ phase: "ready", revision: 2, captions: [friday] }) })
+  await slot.findByRole("button", { name: "Done" })
+  assert.equal(slot.deliveries.length, 0)
+  assert.equal(slot.summaries.length, 0)
+  fireEvent.click(button("Send last request"))
+  await slot.findByRole("button", { name: "Sent" })
+  assert.deepEqual(slot.deliveries.map(d => d.input[0].text), [friday.text])
+  fireEvent.click(button("Transcript"))
+  assert.equal(slot.getByRole("region", { name: "Full transcript to send" }).textContent,
+    "Voice transcript (for context)\n\nYou — Use Monday\n\nYou — Use Friday instead")
+})
+
+test("a failed final read requires transcript review before sending", async t => {
+  const pending = Promise.withResolvers()
+  const slot = mount(t, { agent: {
+    read: ({ revision }) => revision === -1 ? {
+      phase: "ready", revision: 1, sdp: "answer", contextCount: 1, thinking: false,
+      captions: [{ id: 1, role: "user", text: "Check Monday", final: true }],
+    } : pending.promise,
+    end: () => { pending.reject(new Error("offline")); throw new Error("offline") },
+  } })
+  fireEvent.click(slot.getByRole("button", { name: "Start Codex Voice" }))
+  fireEvent.click(await slot.findByRole("button", { name: "End call" }))
+  assert.match((await slot.findByRole("alert")).textContent, /words may be missing/)
+  const send = slot.getByRole("button", { name: "Send last request" })
+  assert.ok(send.disabled)
+  fireEvent.click(slot.getByRole("button", { name: "I've checked the transcript" }))
+  assert.equal(send.disabled, false)
+  assert.equal(slot.deliveries.length, 0)
+})
+
+test("the voice-only option omits chat history from the call and its disclosure", async t => {
+  const slot = mount(t, { providerId: "claude-code" })
+  const toggle = slot.getByRole("checkbox", { name: /Share recent/ })
+  assert.ok(toggle.checked)
+  fireEvent.click(toggle)
+  assert.equal(toggle.checked, false)
+  assert.doesNotMatch(slot.getByText(/OpenAI/).textContent, /recent and new/)
+  fireEvent.click(slot.getByRole("button", { name: "Start Codex Voice" }))
+  await slot.findByRole("button", { name: "End call" })
+  assert.equal(slot.begins[0].includeContext, false)
+  assert.equal(slot.begins[0].threadId, threadId)
+})
+
 test("keep an unsent draft and release the stream when the composer scope changes", async t => {
   const slot = mount(t, { text: "Keep me" })
   fireEvent.click(slot.getByRole("button", { name: "Start Codex Voice" }))
@@ -169,6 +234,7 @@ test("let the user finish a stalled transcript explicitly, even after hanging up
   assert.equal(slot.queryAllByRole("button", { name: "Send last request" }).length, 0)
   assert.equal(slot.queryAllByRole("button", { name: "Send full transcript" }).length, 0)
   fireEvent.click(slot.getByRole("button", { name: "End call" }))
+  await slot.findByRole("button", { name: "Done" })
   fireEvent.click(edit)
   assert.match(slot.getByText(/unfinished transcript/).textContent, /Check the wording/)
   const editor = slot.getByRole("textbox")
@@ -227,6 +293,7 @@ test("the full transcript preview equals the BB message after a last-request sen
   fireEvent.click(await slot.findByRole("button", { name: "Send last request" }))
   await slot.findByRole("button", { name: "Sent" })
   fireEvent.click(slot.getByRole("button", { name: "End call" }))
+  await slot.findByRole("button", { name: "Done" })
   fireEvent.click(slot.getByRole("button", { name: "Transcript" }))
   const preview = slot.getByRole("region", { name: "Full transcript to send" }).textContent
   assert.equal(preview, "Voice transcript (for context)\n\nYou — Check the list.\n\nCodex — I can help.\n\nYou — Just Friday.\n\nCodex — OK.")
