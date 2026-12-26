@@ -58,11 +58,21 @@ export const rpcContract = defineRpcContract({
 })
 
 export default function plugin(bb: BbPluginApi) {
+  const settings = bb.settings.define({
+    includeContext: {
+      type: "boolean",
+      label: "Share chat messages with Codex Voice",
+      description: "During calls, OpenAI receives recent and new messages from the chat, including replies from Claude Code and Antigravity. Changes apply to the next call.",
+      default: true,
+    },
+  })
   const calls = new Calls(bb.sdk.threads, events => new NativeVoice(events))
   const summaries = new SummaryJobs(bb.sdk.threads)
-  // SDP and captions stay on the initiating client's RPCs. No broadcast channel or file storage.
   bb.rpc.register(rpcContract, {
-    begin: ({ offer, providerId, includeContext, ...handle }) => calls.begin(handle, providerId, offer, includeContext),
+    async begin({ offer, providerId, includeContext, ...handle }) {
+      const share = handle.threadId !== null && includeContext !== false && (await settings.get()).includeContext
+      return calls.begin(handle, providerId, offer, share)
+    },
     read: ({ revision, answered, ...handle }) => calls.read(handle, revision, answered),
     end: handle => calls.end(handle),
     summaryStart: ({ turns, providerId, ...handle }) => summaries.start(handle, providerId, turns),

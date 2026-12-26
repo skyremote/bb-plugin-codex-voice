@@ -1,6 +1,7 @@
-import { useEffect, useId, useMemo, useRef, useState } from "react"
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react"
 import {
-  definePluginApp, experimental_useThread as useThread, useBbContext, useComposer, useRpc, useSdk,
+  definePluginApp, experimental_useThread as useThread, useBbContext, useComposer, useRpc, useSdk, useSettings,
+  type PluginComposerApi,
 } from "@get-bb/plugin-sdk/app"
 import { BrowserCall, initial, type CallState } from "./lib/browser.ts"
 import {
@@ -16,6 +17,39 @@ function Wave() {
     strokeLinecap="round" strokeWidth="2.2" aria-hidden="true">
     <path d="M3 10v4m4.5-8v12M12 3v18m4.5-13v8M21 10v4"/>
   </svg>
+}
+
+type Launcher = { start: () => void; providerId: Target["providerId"]; share: boolean }
+const launchers = new Map<string, Launcher>()
+const listeners = new Set<() => void>()
+
+function subscribe(listener: () => void) {
+  listeners.add(listener)
+  return () => { listeners.delete(listener) }
+}
+
+function composerKey({ key, scope, selection }: PluginComposerApi) {
+  return JSON.stringify([key, scope.kind, scope.projectId, scope.kind === "thread" && scope.threadId, selection?.providerId])
+}
+
+function VoiceAction() {
+  const key = composerKey(useComposer())
+  const launcher = useSyncExternalStore(subscribe, () => launchers.get(key))
+  const disclosure = useId()
+  if (!launcher) return null
+  const { start, providerId, share } = launcher
+  const agent = providers[providerId]
+  const note = providerId === "codex" ? "" : share
+    ? `A call shares your voice and this chat's recent and new messages with OpenAI, including ${agent} replies.`
+    : `A call shares your voice with OpenAI. Only what you send goes to ${agent}.`
+  return <>
+    <button type="button" className="bb-codex-voice-action" aria-label="Start Codex Voice"
+      title={note ? "Codex Voice\n" + note : "Codex Voice"}
+      aria-describedby={note ? disclosure : undefined} onClick={start}>
+      <Wave/>
+    </button>
+    {note && <span hidden id={disclosure}>{note}</span>}
+  </>
 }
 
 function Mic({ muted }: { muted: boolean }) {
@@ -40,17 +74,18 @@ function Timer() {
 type Share = "transcript" | "summary"
 type Receipt = { key: string; delivery: "sent" | "queued"; count: number; mode: Share }
 
-// The key on this panel includes both fields, so a new chat or provider always gets a new panel.
 function VoicePanel({ threadId, providerId }: Target) {
   const target: Target = { threadId, providerId }
   const agent = providers[providerId]
-  const disclosure = useId()
+  const settings = useSettings()
+  const shareChat = threadId !== null && settings.values?.includeContext !== false
+  const loading = threadId !== null && settings.isLoading
   const rpc = useRpc<typeof rpcContract>()
   const sdk = useSdk()
   const composer = useComposer()
   const call = useRef<BrowserCall | null>(null)
   const [state, setState] = useState<CallState>(initial)
-  const [includeContext, setIncludeContext] = useState(threadId !== null)
+  const [includeContext, setIncludeContext] = useState(shareChat)
   const [reviewed, setReviewed] = useState(false)
   const [expanded, setExpanded] = useState(false)
   const [sent, setSent] = useState<{ id: number; delivery: "sent" | "queued" }>()
@@ -101,8 +136,9 @@ function VoicePanel({ threadId, providerId }: Target) {
     return () => clearTimeout(timer)
   }, [notice])
 
-  const start = () => {
-    if (busy || (call.current && !ended)) return
+  const start = useCallback(() => {
+    if (loading || busy || (call.current && !ended)) return
+    setIncludeContext(shareChat)
     setSent(undefined)
     setReviewed(false)
     setReceipts({})
@@ -114,7 +150,7 @@ function VoicePanel({ threadId, providerId }: Target) {
     setActionError(undefined)
     setExpanded(false)
     stick.current = true
-    const next = new BrowserCall(rpc, target, value => {
+    const next = new BrowserCall(rpc, { threadId, providerId }, value => {
       if (call.current !== next) return
       if (value.error === "contextCleared" || value.error === "thread") {
         background.current?.abort()
@@ -126,8 +162,22 @@ function VoicePanel({ threadId, providerId }: Target) {
       setState(value)
     })
     call.current = next
-    void next.start(includeContext)
-  }
+    void next.start(shareChat)
+  }, [loading, busy, ended, shareChat, rpc, threadId, providerId])
+
+  const key = composerKey(composer)
+  useLayoutEffect(() => {
+    if (state.phase !== "idle" || loading) return
+    const launcher = { start, providerId, share: shareChat }
+    launchers.set(key, launcher)
+    listeners.forEach(notify => notify())
+    return () => {
+      if (launchers.get(key) !== launcher) return
+      launchers.delete(key)
+      listeners.forEach(notify => notify())
+    }
+  }, [key, state.phase, loading, start, providerId, shareChat])
+
   const share = async (mode: Share) => {
     if (!snapshot.hasUser || unavailable || sending.current || receipts[mode]?.key === snapshot.key) return
     sending.current = true
@@ -214,24 +264,7 @@ function VoicePanel({ threadId, providerId }: Target) {
       setWorking(false)
     }
   }
-  if (state.phase === "idle") {
-    return <div className="bb-codex-voice">
-      <button type="button" className="cv-start" onClick={start} aria-label="Start Codex Voice"
-        aria-describedby={providerId === "codex" ? undefined : disclosure}
-        title={!includeContext ? "Talk to Codex without sharing chat history. Uses your ChatGPT sign-in." :
-          "Talk to Codex with the recent messages in this chat. Uses your ChatGPT sign-in."}>
-        <Wave/><strong>Codex Voice</strong><span>{first ? "Start by voice" : includeContext ? "Talk about this chat" : "Voice only"}</span>
-      </button>
-      {!first && <label className="cv-include cv-help">
-        <input type="checkbox" checked={includeContext} onChange={event => setIncludeContext(event.target.checked)} />
-        Share recent and new chat messages with Codex Voice
-      </label>}
-      {providerId !== "codex" && <div className="cv-help cv-disclosure" id={disclosure}>
-        {!includeContext ? `A call shares your voice with OpenAI. Only what you send goes to ${agent}.` :
-          `A call shares your voice and this chat's recent and new messages with OpenAI, including ${agent} replies.`}
-      </div>}
-    </div>
-  }
+  if (state.phase === "idle") return null
 
   const speaking = state.captions.some(line => line.role === "assistant" && !line.final)
   const title = ended ? "Call ended" : finishing ? "Finishing transcript…" : state.phase === "permission" ? "Waiting for microphone" :
@@ -253,7 +286,7 @@ function VoicePanel({ threadId, providerId }: Target) {
         <Mic muted={state.muted}/>{state.muted ? "Unmute" : "Mute"}
       </button>}
       {ended ? <>
-        <button type="button" onClick={start} disabled={busy}>{state.error ? "Retry" : "New call"}</button>
+        <button type="button" onClick={start} disabled={busy || loading}>{state.error ? "Retry" : "New call"}</button>
         <button type="button" className="cv-quiet" disabled={busy} onClick={() => {
           call.current = null
           setNotice(undefined)
@@ -391,6 +424,7 @@ export default definePluginApp(app => {
   app.composer.customize({
     id: "codex-voice",
     scopes: ["thread", "new-thread"],
+    actions: [{ id: "start", component: VoiceAction }],
     banners: [{ id: "call", chrome: "bare", component: Banner }],
   })
 })

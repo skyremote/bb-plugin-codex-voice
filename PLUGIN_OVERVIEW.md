@@ -1,4 +1,4 @@
-Open **New thread**, choose **Codex**, **Claude Code** or **Google Antigravity** and tap **Codex Voice** above the message box. Talk through an idea before you write a prompt. In an existing chat with one of them, you can ask a follow-up about the recent conversation.
+Open **New thread**, choose **Codex**, **Claude Code** or **Google Antigravity** and tap the waveform icon next to the microphone in the message box. Expand the message box to show its controls. In an existing chat, you can ask a follow-up about the recent conversation.
 
 The voice is always Codex. Messages you send go to the agent in your chat. Antigravity is where BB runs Gemini, and it can run other models too.
 
@@ -16,6 +16,6 @@ On a blank New thread screen, sending creates the thread and ends the call. If t
 
 Use BB 0.52 or later with a compatible Codex CLI signed in to ChatGPT on the BB host. Native realtime voice is experimental. You need account access, a microphone and WebRTC. Use HTTPS for remote access. Tested with Codex CLI 0.177.1 on macOS.
 
-OpenAI processes your voice. Existing chats share recent and new messages by default, including replies from Claude Code or Antigravity. For sensitive chats, uncheck **Share recent and new chat messages with Codex Voice** before starting. The plugin then skips the chat history and live updates. New thread always starts without chat history.
+OpenAI processes your voice. Existing chats share recent and new messages by default, including replies from Claude Code or Antigravity. To turn this off, open **Settings → Plugins → Codex Voice** and disable **Share chat messages with Codex Voice**. The change applies to the next call. New thread always starts without chat history.
 
 Voice and summaries can count towards account limits. The plugin needs no separate API key or speech service. BB runs messages you send with your selected permissions.

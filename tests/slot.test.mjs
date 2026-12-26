@@ -43,26 +43,34 @@ for (const name of ["window", "document", "navigator", "Node", "HTMLElement", "R
 }
 const { loadPluginApp, renderSlot } = await import("@get-bb/plugin-sdk/testing/app")
 const { fireEvent, waitFor, act } = await import("@testing-library/react")
-const { createElement } = await import("react")
+const { createElement, Fragment } = await import("react")
 const { useComposer } = await import("@get-bb/plugin-sdk/app")
 const app = await loadPluginApp(() => import("../app.tsx"))
 hooks.deregister()
-const registration = app.composerCustomizations[0].banners[0]
+const { actions: [action], banners: [panel] } = app.composerCustomizations[0]
+function ComposerSlots() {
+  const composer = useComposer()
+  return createElement(Fragment, {},
+    createElement("div", { "data-testid": "banner" }, createElement(panel.component)),
+    createElement("div", { "data-testid": "actions" }, composer.layout === "expanded" && createElement(action.component)))
+}
+const registration = { ...panel, component: ComposerSlots }
 const threadId = "thr_example"
 const context = { projectId: "proj_test", threadId }
 
 function mount(t, { providerId = "codex", picker = providerId, text = "", delivery = "sent", partial = false,
-  extra = [], agent = {}, fresh = false, composer = {}, target = registration } = {}) {
+  extra = [], agent = {}, fresh = false, composer = {}, target = registration, settings } = {}) {
   let end = () => {}
   const deliveries = [], summaries = [], cancelled = [], begins = []
   const slot = renderSlot(target, {}, {
+    settings,
     context: fresh ? { ...context, threadId: null } : context,
     sdk: { threads: { send: async payload => {
       deliveries.push(payload)
       return { ok: true, delivery }
     } } },
     threads: { [threadId]: { status: "ready", thread: { id: threadId, providerId } } },
-    composer: { text, isRunning: !fresh, selection: { providerId: picker }, layout: "compact", ...composer },
+    composer: { text, isRunning: !fresh, selection: { providerId: picker }, layout: "expanded", ...composer },
     rpc: {
       begin: payload => { begins.push(payload); return {} },
       summaryStart: payload => { summaries.push(payload); return { status: "running" } },
@@ -183,13 +191,37 @@ test("a failed final read requires transcript review before sending", async t =>
   assert.equal(slot.deliveries.length, 0)
 })
 
-test("the voice-only option omits chat history from the call and its disclosure", async t => {
-  const slot = mount(t, { providerId: "claude-code" })
-  const toggle = slot.getByRole("checkbox", { name: /Share recent/ })
-  assert.ok(toggle.checked)
-  fireEvent.click(toggle)
-  assert.equal(toggle.checked, false)
-  assert.doesNotMatch(slot.getByText(/OpenAI/).textContent, /recent and new/)
+test("the launcher is a single toolbar icon and the bare banner is empty before and after the call", async t => {
+  const slot = mount(t)
+  const start = slot.getByRole("button", { name: "Start Codex Voice" })
+  assert.equal(start.parentElement, slot.getByTestId("actions"))
+  assert.equal(start.textContent, "")
+  assert.ok(start.querySelector("svg"))
+  assert.equal(start.title, "Codex Voice")
+  assert.equal(slot.getByTestId("banner").childElementCount, 0)
+  assert.equal(slot.queryByRole("checkbox"), null)
+  assert.equal(slot.inspection.rpcCalls.length, 0)
+  fireEvent.click(start)
+  const end = await slot.findByRole("button", { name: "End call" })
+  assert.equal(slot.begins[0].includeContext, true)
+  assert.equal(slot.queryByRole("button", { name: "Start Codex Voice" }), null)
+  fireEvent.click(end)
+  fireEvent.click(await slot.findByRole("button", { name: "Done" }))
+  const again = await slot.findByRole("button", { name: "Start Codex Voice" })
+  assert.equal(slot.getByTestId("banner").childElementCount, 0)
+  assert.equal(again.parentElement, slot.getByTestId("actions"))
+})
+
+test("a collapsed composer never shows an idle banner", t => {
+  const slot = mount(t, { composer: { layout: "compact" } })
+  assert.equal(slot.getByTestId("banner").childElementCount, 0)
+  assert.equal(slot.queryByRole("button"), null)
+})
+
+test("the plugin setting disables chat history and changes the disclosure without adding a checkbox", async t => {
+  const slot = mount(t, { providerId: "claude-code", settings: { includeContext: false } })
+  assert.equal(slot.queryByRole("checkbox"), null)
+  assert.doesNotMatch(slot.getByRole("button", { name: "Start Codex Voice" }).title, /recent and new/)
   fireEvent.click(slot.getByRole("button", { name: "Start Codex Voice" }))
   await slot.findByRole("button", { name: "End call" })
   assert.equal(slot.begins[0].includeContext, false)
@@ -374,7 +406,7 @@ test("New thread shows Codex Voice before any request and never submits on hang-
   assert.deepEqual(app.composerCustomizations[0].scopes, ["thread", "new-thread"])
   const slot = mount(t, { fresh: true })
   assert.equal(slot.inspection.rpcCalls.length, 0)
-  assert.ok(slot.getByText("Start by voice"))
+  assert.ok(slot.getByRole("button", { name: "Start Codex Voice" }))
   fireEvent.click(slot.getByRole("button", { name: "Start Codex Voice" }))
   await slot.findByRole("button", { name: "Send last request" })
   assert.equal(slot.inspection.rpcCalls[0].input.threadId, null)
@@ -554,6 +586,8 @@ for (const [providerId, name] of agents) {
       } else {
         const text = slot.getByText(/OpenAI/)
         assert.equal(text.id, note)
+        assert.ok(text.hidden)
+        assert.ok(start.title.includes(text.textContent))
         assert.equal(text.textContent, fresh ?
           "A call shares your voice with OpenAI. Only what you send goes to " + name + "." :
           "A call shares your voice and this chat's recent and new messages with OpenAI, including " + name + " replies.")
