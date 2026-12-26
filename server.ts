@@ -32,6 +32,7 @@ const snapshot = z.strictObject({
   error: problem.optional(),
   contextCount: z.number().int().nonnegative(),
   thinking: z.boolean(),
+  more: z.boolean().optional(),
   captions: z.array(speech.extend({
     id: z.number().int().positive(),
     final: z.boolean(),
@@ -40,14 +41,14 @@ const snapshot = z.strictObject({
 
 export const rpcContract = defineRpcContract({
   begin: {
-    input: handle.extend({ providerId, offer: z.string().min(1).max(MAX_OFFER) }),
+    input: handle.extend({ providerId, offer: z.string().min(1).max(MAX_OFFER), includeContext: z.boolean().optional() }),
     output: z.strictObject({ error: problem.optional() }),
   },
   read: {
     input: handle.extend({ revision: z.number().int().min(-1), answered: z.boolean() }),
     output: snapshot,
   },
-  end: { input: handle, output: z.null() },
+  end: { input: handle, output: snapshot.nullable() },
   summaryStart: {
     input: job.extend({ providerId, turns: z.array(speech).min(1).max(MAX_SUMMARY_INPUT / 30) }),
     output: summary,
@@ -57,16 +58,23 @@ export const rpcContract = defineRpcContract({
 })
 
 export default function plugin(bb: BbPluginApi) {
+  const settings = bb.settings.define({
+    includeContext: {
+      type: "boolean",
+      label: "Share chat messages with Codex Voice",
+      description: "During calls, OpenAI receives recent and new messages from the chat, including replies from Claude Code and Antigravity. Changes apply to the next call.",
+      default: true,
+    },
+  })
   const calls = new Calls(bb.sdk.threads, events => new NativeVoice(events))
   const summaries = new SummaryJobs(bb.sdk.threads)
-  // SDP and captions stay on the initiating client's RPCs. No broadcast channel or file storage.
   bb.rpc.register(rpcContract, {
-    begin: ({ offer, providerId, ...handle }) => calls.begin(handle, providerId, offer),
-    read: ({ revision, answered, ...handle }) => calls.read(handle, revision, answered),
-    async end(handle) {
-      await calls.end(handle)
-      return null
+    async begin({ offer, providerId, includeContext, ...handle }) {
+      const share = handle.threadId !== null && includeContext !== false && (await settings.get()).includeContext
+      return calls.begin(handle, providerId, offer, share)
     },
+    read: ({ revision, answered, ...handle }) => calls.read(handle, revision, answered),
+    end: handle => calls.end(handle),
     summaryStart: ({ turns, providerId, ...handle }) => summaries.start(handle, providerId, turns),
     summaryRead: handle => summaries.read(handle),
     summaryCancel: handle => { summaries.cancel(handle); return null },

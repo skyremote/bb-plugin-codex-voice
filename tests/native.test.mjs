@@ -1,64 +1,50 @@
-import { test } from "node:test"
+import { after, before, test } from "node:test"
 import assert from "node:assert/strict"
-import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { AsyncLocalStorage } from "node:async_hooks"
+import childProcess from "node:child_process"
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs"
+import { syncBuiltinESMExports } from "node:module"
 import { join } from "node:path"
 import { tmpdir } from "node:os"
+import { fileURLToPath } from "node:url"
+import { createFakePluginHost } from "@get-bb/plugin-sdk/testing"
+import plugin from "../server.ts"
 import { NativeVoice } from "../lib/native.ts"
 import { summarise } from "../lib/summary.ts"
 
-// Exercise the real child process and JSON-lines code without touching a real account.
-// The fake executable is the only program on PATH while constructing each client.
+const executable = fileURLToPath(new URL("./fixtures/codex.mjs", import.meta.url))
+const fixtureOptions = new AsyncLocalStorage()
+const spawn = childProcess.spawn
+
+before(() => {
+  childProcess.spawn = (command, args, options) => {
+    assert.equal(command, "codex")
+    assert.equal(options.shell, false)
+    const config = fixtureOptions.getStore()
+    assert.ok(config)
+    return spawn(process.execPath, [executable, JSON.stringify(config), ...args], options)
+  }
+  syncBuiltinESMExports()
+})
+
+after(() => {
+  childProcess.spawn = spawn
+  syncBuiltinESMExports()
+})
+
 function fixture(t, { auth = "chatgpt", ephemeral = true, sandbox = "readOnly", summaryMode } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "codex-voice-spec-"))
-  const executable = join(dir, "codex")
   const log = join(dir, "requests")
-  writeFileSync(executable, "#!" + process.execPath + "\n" + [
-    "const fs = require('node:fs'), rl = require('node:readline')",
-    "const log = " + JSON.stringify(log),
-    "const mode = " + JSON.stringify(summaryMode),
-    "const send = msg => console.log(JSON.stringify(msg))",
-    "fs.appendFileSync(log, JSON.stringify({ cwd: process.cwd(), args: process.argv.slice(2) }) + '\\n')",
-    "rl.createInterface({input:process.stdin}).on('line', line => {",
-    "  const {id,method,params} = JSON.parse(line)",
-    "  fs.appendFileSync(log,line+'\\n')",
-    "  if(id==null)return",
-    "  const result = {",
-    "    'account/read': {account:{type:" + JSON.stringify(auth) + "}},",
-    "    'config/read': {config:{mcp_servers:{example:{enabled:true},another:{enabled:true}}}},",
-    "    'thread/start': {thread:{id:'temp-id',ephemeral:" + ephemeral + "},modelProvider:'openai',sandbox:{type:" + JSON.stringify(sandbox) + "}},",
-    "    'turn/start': {turn:{id:'one-turn'}},",
-    "  }[method] || {}",
-    "  send({id,result})",
-    "  if(method==='turn/start'){",
-    "    const threadId='temp-id', turnId='one-turn'",
-    "    if(mode==='tool')send({method:'item/started',params:{threadId,turnId,item:{type:'commandExecution'}}})",
-    "    const text=mode==='invalid'?'invalid':JSON.stringify({summary:'The colour was blue.'})",
-    "    send({method:'item/completed',params:{threadId,turnId,item:{type:'agentMessage',phase:'final_answer',text}}})",
-    "    for(const phase of ['commentary','partial_answer'])send({method:'item/completed',params:{threadId,turnId,item:{type:'agentMessage',phase,text:'ignore me'}}})",
-    "    send({method:'item/completed',params:{threadId:'unrelated',turnId,item:{type:'agentMessage',text:'not ours'}}})",
-    "    send({method:'turn/completed',params:{threadId,turn:{id:turnId,status:mode==='failed'?'failed':'completed'}}})",
-    "  }",
-    "  if(method==='thread/realtime/start'){",
-    "    for(const threadId of ['not-ours','temp-id']){",
-    "      send({method:'thread/realtime/sdp',params:{threadId,sdp:'m=audio '+threadId}})",
-    "      send({method:'thread/realtime/transcript/done',params:{threadId,role:'assistant',text:threadId}})",
-    "    }",
-    "  }",
-    "})",
-  ].join("\n"))
-  chmodSync(executable, 0o700)
   const ready = [], captions = [], errors = []
-  const path = process.env.PATH
   let voice, result
-  try {
-    process.env.PATH = dir
+  t.after(async () => { await voice?.close(); rmSync(dir, { recursive: true, force: true }) })
+  fixtureOptions.run({ log, auth, ephemeral, sandbox, summaryMode }, () => {
     if (summaryMode) result = summarise(history, new AbortController().signal)
     else voice = new NativeVoice({
       ready: sdp => ready.push(sdp), caption: (...args) => captions.push(args),
       fail: error => errors.push(error.code), thinking() {},
     })
-  } finally { process.env.PATH = path }
-  t.after(async () => { await voice?.close(); rmSync(dir, { recursive: true, force: true }) })
+  })
   return {
     voice, ready, captions, errors, result,
     requests: () => readFileSync(log, "utf8").trim().split("\n").map(line => JSON.parse(line)),
@@ -66,6 +52,44 @@ function fixture(t, { auth = "chatgpt", ephemeral = true, sandbox = "readOnly", 
 }
 
 const history = [{ role: "user", text: "Remember the colour." }, { role: "assistant", text: "Blue." }]
+
+test("the BB voice-only RPC exchanges a real CLI fixture transcript without reading chat text", async t => {
+  const dir = mkdtempSync(join(tmpdir(), "codex voice rpc "))
+  const log = join(dir, "requests")
+  const thread = { id: "thr_voice", providerId: "claude-code", archivedAt: null, deletedAt: null }
+  const handle = { threadId: thread.id, sessionId: crypto.randomUUID() }
+  let pages = 0
+  const { bb, harness } = createFakePluginHost({ pluginId: "codex-voice", sdk: { threads: {
+    get: async () => thread,
+    timeline: async () => { pages++; throw Error("Unexpected timeline access") },
+  } } })
+  t.after(async () => {
+    await harness.lifecycle.dispose()
+    rmSync(dir, { recursive: true, force: true })
+  })
+  await plugin(bb)
+  await fixtureOptions.run({ log, auth: "chatgpt", ephemeral: true, sandbox: "readOnly" }, async () => {
+    const rpc = (name, data) => harness.behavior.callRpc(name, data)
+    const offer = "v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=fingerprint:sha-256 AB:CD\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n"
+    assert.deepEqual(await rpc("begin", { ...handle, offer, providerId: thread.providerId, includeContext: false }), {})
+    let response = await rpc("read", { ...handle, revision: -1, answered: false })
+    for (let i = 0; i < 3 && !response.captions.length && response.phase !== "closed"; i++) {
+      response = await rpc("read", { ...handle, revision: response.revision, answered: !!response.sdp })
+    }
+    assert.equal(response.phase, "ready")
+    assert.equal(response.contextCount, 0)
+    const last = await rpc("end", handle)
+    assert.equal(last.phase, "closed")
+    assert.deepEqual(last.captions, [{ role: "assistant", text: "temp-id", id: 1, final: true }])
+    assert.equal(pages, 0)
+    const requests = readFileSync(log, "utf8").trim().split("\n").map(line => JSON.parse(line))
+    const rt = requests.find(message => message.method === "thread/realtime/start").params
+    assert.deepEqual(rt.initialItems, [])
+    assert.match(rt.prompt, /chose not to share the chat/)
+    assert.ok(!requests.some(r => r.method === "thread/inject_items"))
+  })
+})
+
 test("both layers of voice get the same history and can target only the new disposable session", async t => {
   const f = fixture(t)
   await f.voice.start("test-offer", history, false, "codex")
@@ -73,6 +97,7 @@ test("both layers of voice get the same history and can target only the new disp
   await f.voice.close()
   const [meta, ...requests] = f.requests()
   assert.equal(existsSync(meta.cwd), false)
+  assert.deepEqual(meta.args.slice(0, 3), ["app-server", "--listen", "stdio://"])
   assert.ok(meta.args.includes("shell_tool") && meta.args.includes("hooks"))
   const select = method => requests.filter(m => m.method === method).map(m => m.params)
   const start = select("thread/start")[0]

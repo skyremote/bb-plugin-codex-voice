@@ -43,32 +43,39 @@ for (const name of ["window", "document", "navigator", "Node", "HTMLElement", "R
 }
 const { loadPluginApp, renderSlot } = await import("@get-bb/plugin-sdk/testing/app")
 const { fireEvent, waitFor, act } = await import("@testing-library/react")
-const { createElement } = await import("react")
+const { createElement, Fragment } = await import("react")
 const { useComposer } = await import("@get-bb/plugin-sdk/app")
 const app = await loadPluginApp(() => import("../app.tsx"))
 hooks.deregister()
-const registration = app.composerCustomizations[0].banners[0]
+const { actions: [action], banners: [panel] } = app.composerCustomizations[0]
+function ComposerSlots() {
+  const composer = useComposer()
+  return createElement(Fragment, {},
+    createElement("div", { "data-testid": "banner" }, createElement(panel.component)),
+    createElement("div", { "data-testid": "actions" }, composer.layout === "expanded" && createElement(action.component)))
+}
+const registration = { ...panel, component: ComposerSlots }
 const threadId = "thr_example"
 const context = { projectId: "proj_test", threadId }
 
 function mount(t, { providerId = "codex", picker = providerId, text = "", delivery = "sent", partial = false,
-  extra = [], agent = {}, fresh = false, composer = {}, target = registration } = {}) {
+  extra = [], agent = {}, fresh = false, composer = {}, target = registration, settings } = {}) {
   let end = () => {}
   const deliveries = [], summaries = [], cancelled = [], begins = []
   const slot = renderSlot(target, {}, {
+    settings,
     context: fresh ? { ...context, threadId: null } : context,
     sdk: { threads: { send: async payload => {
       deliveries.push(payload)
       return { ok: true, delivery }
     } } },
     threads: { [threadId]: { status: "ready", thread: { id: threadId, providerId } } },
-    composer: { text, isRunning: !fresh, selection: { providerId: picker }, layout: "compact", ...composer },
+    composer: { text, isRunning: !fresh, selection: { providerId: picker }, layout: "expanded", ...composer },
     rpc: {
       begin: payload => { begins.push(payload); return {} },
       summaryStart: payload => { summaries.push(payload); return { status: "running" } },
       summaryRead: () => ({ status: "ready", text: "A list review was requested." }),
       summaryCancel: payload => { cancelled.push(payload); return null },
-      ...agent,
       read: ({ revision }) => revision === -1 ? {
         phase: "ready", revision: 1, sdp: "answer", contextCount: 2, thinking: false,
         captions: partial ? [{ id: 1, role: "user", text: "Check the", final: false }] : [
@@ -76,8 +83,9 @@ function mount(t, { providerId = "codex", picker = providerId, text = "", delive
           { id: 2, role: "assistant", text: "I can help.", final: true },
           ...extra,
         ],
-      } : new Promise(resolve => { end = () => resolve({ phase: "closed" }) }),
-      end: () => { end(); return null },
+      } : new Promise(resolve => { end = () => resolve({ phase: "closed", revision: 2, captions: [] }) }),
+      end: () => { end(); return { phase: "closed", revision: 2, captions: [] } },
+      ...agent,
     },
   })
   t.after(() => slot.lifecycle.unmount())
@@ -131,6 +139,95 @@ test("one tap sends to a busy thread directly and leaves the BB draft alone", as
   assert.equal(track.readyState, "ended")
 })
 
+test("hang-up waits for the correction in transit before enabling any send", async t => {
+  const pending = Promise.withResolvers()
+  const closing = Promise.withResolvers()
+  const monday = { id: 1, role: "user", text: "Use Monday", final: true }
+  const friday = { id: 2, role: "user", text: "Use Friday instead", final: true }
+  const initial = { phase: "ready", revision: 1, sdp: "answer", captions: [monday], contextCount: 2, thinking: false }
+  const slot = mount(t, { providerId: "claude-code", agent: {
+    read: ({ revision }) => revision === -1 ? initial : pending.promise,
+    end: () => closing.promise,
+  } })
+  const button = name => slot.getByRole("button", { name })
+  fireEvent.click(button("Start Codex Voice"))
+  fireEvent.click(await slot.findByRole("button", { name: "End call" }))
+  assert.equal(track.readyState, "ended")
+  assert.ok(slot.getByText("Finishing transcript…"))
+  for (const action of ["Send last request", "Send full transcript", "Summarise and send", "Edit request"]) {
+    assert.ok(button(action).disabled)
+    fireEvent.click(button(action))
+  }
+  await act(async () => { closing.resolve({ phase: "closed", revision: 3, captions: [monday] }) })
+  assert.ok(button("Send last request").disabled)
+  await act(async () => { pending.resolve({ phase: "ready", revision: 2, captions: [friday] }) })
+  await slot.findByRole("button", { name: "Done" })
+  assert.equal(slot.deliveries.length, 0)
+  assert.equal(slot.summaries.length, 0)
+  fireEvent.click(button("Send last request"))
+  await slot.findByRole("button", { name: "Sent" })
+  assert.deepEqual(slot.deliveries.map(d => d.input[0].text), [friday.text])
+  fireEvent.click(button("Transcript"))
+  assert.equal(slot.getByRole("region", { name: "Full transcript to send" }).textContent,
+    "Voice transcript (for context)\n\nYou — Use Monday\n\nYou — Use Friday instead")
+})
+
+test("a failed final read requires transcript review before sending", async t => {
+  const pending = Promise.withResolvers()
+  const slot = mount(t, { agent: {
+    read: ({ revision }) => revision === -1 ? {
+      phase: "ready", revision: 1, sdp: "answer", contextCount: 1, thinking: false,
+      captions: [{ id: 1, role: "user", text: "Check Monday", final: true }],
+    } : pending.promise,
+    end: () => { pending.reject(new Error("offline")); throw new Error("offline") },
+  } })
+  fireEvent.click(slot.getByRole("button", { name: "Start Codex Voice" }))
+  fireEvent.click(await slot.findByRole("button", { name: "End call" }))
+  assert.match((await slot.findByRole("alert")).textContent, /words may be missing/)
+  const send = slot.getByRole("button", { name: "Send last request" })
+  assert.ok(send.disabled)
+  fireEvent.click(slot.getByRole("button", { name: "I've checked the transcript" }))
+  assert.equal(send.disabled, false)
+  assert.equal(slot.deliveries.length, 0)
+})
+
+test("the launcher is a single toolbar icon and the bare banner is empty before and after the call", async t => {
+  const slot = mount(t)
+  const start = slot.getByRole("button", { name: "Start Codex Voice" })
+  assert.equal(start.parentElement, slot.getByTestId("actions"))
+  assert.equal(start.textContent, "")
+  assert.ok(start.querySelector("svg"))
+  assert.equal(start.title, "Codex Voice")
+  assert.equal(slot.getByTestId("banner").childElementCount, 0)
+  assert.equal(slot.queryByRole("checkbox"), null)
+  assert.equal(slot.inspection.rpcCalls.length, 0)
+  fireEvent.click(start)
+  const end = await slot.findByRole("button", { name: "End call" })
+  assert.equal(slot.begins[0].includeContext, true)
+  assert.equal(slot.queryByRole("button", { name: "Start Codex Voice" }), null)
+  fireEvent.click(end)
+  fireEvent.click(await slot.findByRole("button", { name: "Done" }))
+  const again = await slot.findByRole("button", { name: "Start Codex Voice" })
+  assert.equal(slot.getByTestId("banner").childElementCount, 0)
+  assert.equal(again.parentElement, slot.getByTestId("actions"))
+})
+
+test("a collapsed composer never shows an idle banner", t => {
+  const slot = mount(t, { composer: { layout: "compact" } })
+  assert.equal(slot.getByTestId("banner").childElementCount, 0)
+  assert.equal(slot.queryByRole("button"), null)
+})
+
+test("the plugin setting disables chat history and changes the disclosure without adding a checkbox", async t => {
+  const slot = mount(t, { providerId: "claude-code", settings: { includeContext: false } })
+  assert.equal(slot.queryByRole("checkbox"), null)
+  assert.doesNotMatch(slot.getByRole("button", { name: "Start Codex Voice" }).title, /recent and new/)
+  fireEvent.click(slot.getByRole("button", { name: "Start Codex Voice" }))
+  await slot.findByRole("button", { name: "End call" })
+  assert.equal(slot.begins[0].includeContext, false)
+  assert.equal(slot.begins[0].threadId, threadId)
+})
+
 test("keep an unsent draft and release the stream when the composer scope changes", async t => {
   const slot = mount(t, { text: "Keep me" })
   fireEvent.click(slot.getByRole("button", { name: "Start Codex Voice" }))
@@ -169,6 +266,7 @@ test("let the user finish a stalled transcript explicitly, even after hanging up
   assert.equal(slot.queryAllByRole("button", { name: "Send last request" }).length, 0)
   assert.equal(slot.queryAllByRole("button", { name: "Send full transcript" }).length, 0)
   fireEvent.click(slot.getByRole("button", { name: "End call" }))
+  await slot.findByRole("button", { name: "Done" })
   fireEvent.click(edit)
   assert.match(slot.getByText(/unfinished transcript/).textContent, /Check the wording/)
   const editor = slot.getByRole("textbox")
@@ -227,6 +325,7 @@ test("the full transcript preview equals the BB message after a last-request sen
   fireEvent.click(await slot.findByRole("button", { name: "Send last request" }))
   await slot.findByRole("button", { name: "Sent" })
   fireEvent.click(slot.getByRole("button", { name: "End call" }))
+  await slot.findByRole("button", { name: "Done" })
   fireEvent.click(slot.getByRole("button", { name: "Transcript" }))
   const preview = slot.getByRole("region", { name: "Full transcript to send" }).textContent
   assert.equal(preview, "Voice transcript (for context)\n\nYou — Check the list.\n\nCodex — I can help.\n\nYou — Just Friday.\n\nCodex — OK.")
@@ -307,7 +406,7 @@ test("New thread shows Codex Voice before any request and never submits on hang-
   assert.deepEqual(app.composerCustomizations[0].scopes, ["thread", "new-thread"])
   const slot = mount(t, { fresh: true })
   assert.equal(slot.inspection.rpcCalls.length, 0)
-  assert.ok(slot.getByText("Start by voice"))
+  assert.ok(slot.getByRole("button", { name: "Start Codex Voice" }))
   fireEvent.click(slot.getByRole("button", { name: "Start Codex Voice" }))
   await slot.findByRole("button", { name: "Send last request" })
   assert.equal(slot.inspection.rpcCalls[0].input.threadId, null)
@@ -487,6 +586,8 @@ for (const [providerId, name] of agents) {
       } else {
         const text = slot.getByText(/OpenAI/)
         assert.equal(text.id, note)
+        assert.ok(text.hidden)
+        assert.ok(start.title.includes(text.textContent))
         assert.equal(text.textContent, fresh ?
           "A call shares your voice with OpenAI. Only what you send goes to " + name + "." :
           "A call shares your voice and this chat's recent and new messages with OpenAI, including " + name + " replies.")

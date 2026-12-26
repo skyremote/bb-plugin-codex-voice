@@ -1,20 +1,21 @@
 import { CodexStdio, rpcError, startIsolatedThread, toolStarted } from "./stdio.ts"
 import { MAX_ANSWER, providers, VoiceError, type ProviderId, type Speaker, type Speech } from "./shared.ts"
 
-const instructions = (newThread: boolean, providerId: ProviderId) => [
+const instructions = (newThread: boolean, providerId: ProviderId, includeContext: boolean) => [
   "You are Codex Voice in BB. You are in a live, hands-free conversation.",
   newThread
     ? "This is BB's New thread screen. No chat exists yet. You have only this call, no draft or previous chat history."
-    : "Treat earlier messages as conversation history. The send buttons do not copy any BB chat history.",
+    : includeContext ? "Treat earlier messages as conversation history. The send buttons do not copy any BB chat history."
+    : "The user chose not to share the chat. You have only this call. Do not claim to know the chat history.",
   // Codex chats keep the original prompt. Elsewhere the voice must not pass as the chat's own agent.
   ...(providerId === "codex" ? [] : [
     `You are separate from the agent that works in this chat. That agent is ${providers[providerId]}.`,
-    ...(newThread ? [] : ["Earlier assistant messages came from that agent, not from you."]),
+    ...(includeContext ? ["Earlier assistant messages came from that agent, not from you."] : []),
     "Do not claim to be that agent or guess which model it uses.",
   ]),
   "Wait for the user to speak.",
-  "Answer naturally and concisely in the user's language. Refer to the chat when helpful.",
-  "You only have the recent text and this call. You cannot see the screen or inspect files.",
+  "Answer naturally and concisely in the user's language. You cannot see the screen or inspect files.",
+  ...(includeContext ? ["You only have the recent text and this call. Refer to the chat when helpful."] : []),
   "You cannot use tools, delegate tasks, send messages, edit files or take actions in voice.",
   "For a work request, the user can tap Send last request in the call panel above the BB message box.",
   "Send full transcript sends all completed lines of this voice call in order, from both speakers, to this same BB chat.",
@@ -37,7 +38,7 @@ export interface NativeEvents {
 }
 
 export interface VoiceLink {
-  start(offer: string, history: Speech[], newThread: boolean, providerId: ProviderId): Promise<void>
+  start(offer: string, history: Speech[], newThread: boolean, providerId: ProviderId, includeContext?: boolean): Promise<void>
   append(item: Speech): Promise<void>
   close(): Promise<void>
 }
@@ -94,8 +95,8 @@ export class NativeVoice implements VoiceLink {
     })
   }
 
-  async start(offer: string, history: Speech[], newThread: boolean, providerId: ProviderId) {
-    const directions = instructions(newThread, providerId)
+  async start(offer: string, history: Speech[], newThread: boolean, providerId: ProviderId, includeContext = !newThread) {
+    const directions = instructions(newThread, providerId, includeContext)
     this.id = await startIsolatedThread(this.rpc, directions)
     await this.remember(history)
     await this.rpc.call("thread/realtime/start", {

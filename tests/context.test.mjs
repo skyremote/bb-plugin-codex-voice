@@ -1,6 +1,6 @@
 import test from "node:test"
 import assert from "node:assert/strict"
-import { MAX_BYTES, MAX_ITEMS, checkThread, readContext, selectContext, visibleText } from "../lib/context.ts"
+import { ContextSync, MAX_BYTES, MAX_ITEMS, checkThread, readContext, selectContext, visibleText } from "../lib/context.ts"
 import { rpcError } from "../lib/stdio.ts"
 import { childEnvironment } from "../lib/profile.ts"
 import { isSupported, providerIds } from "../lib/shared.ts"
@@ -163,4 +163,119 @@ test("read a size-limited older page once and keep the first page's live cursor"
   assert.equal(pages[1].beforeAnchorSeq, 2)
   assert.equal(pages[1].beforeAnchorId, "r2")
   assert.equal(pages[1].segmentLimit, 23)
+})
+
+function liveContext() {
+  let page
+  const sync = new ContextSync({
+    get: async () => thread,
+    timeline: async args => {
+      assert.equal(args.threadId, threadId)
+      assert.equal(args.includeNestedRows, true)
+      assert.equal(args.deferContent, true)
+      return typeof page === "function" ? page(args) : page
+    },
+  }, threadId, thread.providerId)
+  return value => {
+    page = value
+    return sync.read()
+  }
+}
+
+test("the first streaming row is remembered across repetition, extension and rewrite", async () => {
+  const read = liveContext()
+  const update = (maxSeq, text, id = "part") => read({
+    maxSeq, rows: [row(maxSeq, { role: "assistant", id, text })],
+  })
+  assert.deepEqual((await update(1, "Alpha\n")).items, [{ role: "assistant", text: "Alpha" }])
+  assert.deepEqual(await update(2, "Alpha\n"), { items: [], cursor: 2 })
+  assert.deepEqual((await update(3, "Alpha\nBeta")).items, [{ role: "assistant", text: "Beta" }])
+  assert.deepEqual((await update(4, "Gamma")).items, [{ role: "assistant", text: "[Updated message] Gamma" }])
+  assert.deepEqual((await update(5, "Gamma", "another")).items, [{ role: "assistant", text: "Gamma" }])
+})
+
+test("streamed continuations are compared after redaction, including after a long starter", async () => {
+  const read = liveContext()
+  const update = (maxSeq, text) => read({ maxSeq, rows: [row(maxSeq, { id: "part", text })] })
+  const prefix = "A".repeat(6000)
+  assert.ok(Buffer.byteLength((await update(1, prefix)).items[0].text) <= 5000)
+  assert.deepEqual((await update(2, prefix + "\nNext")).items, [{ role: "user", text: "Next" }])
+  const masked = await update(3, prefix + "\nNext\npassword = one")
+  assert.doesNotMatch(JSON.stringify(masked), /one/)
+  assert.deepEqual((await update(4, prefix + "\nNext\npassword = two")).items, [])
+})
+
+test("live reads include messages folded between two events and deduplicate overlapping rows", async () => {
+  const read = liveContext()
+  await read({ rows: [row(1)], maxSeq: 1 })
+  const progress = row(2, { role: "assistant", text: "Progress" })
+  const result = await read({
+    maxSeq: 5, rows: [
+      row(5, { kind: "turn", children: [
+        progress, row(3, { kind: "work", text: "hidden" }), row(4, { threadId: "thr_other" }),
+      ] }),
+      row(5, { role: "assistant", text: "Done" }),
+    ],
+    timelinePage: { olderCursor: null, olderRowUpdates: [progress] },
+  })
+  assert.deepEqual(result.items.map(item => item.text), ["Progress", "Done"])
+})
+
+test("live reads follow size-limited pages through a split turn, including older row updates", async () => {
+  const read = liveContext()
+  await read({ rows: [row(1)], maxSeq: 1 })
+  const calls = []
+  const result = await read(({ beforeAnchorId, beforeAnchorSeq }) => {
+    calls.push([beforeAnchorId, beforeAnchorSeq])
+    if (beforeAnchorId === "part2") return {
+      maxSeq: 5, rows: [row(3)], timelinePage: { returnedSegmentCount: 1, olderCursor: null },
+    }
+    if (beforeAnchorId === "part1") return {
+      maxSeq: 5, rows: [row(4)], timelinePage: {
+        olderCursor: { anchorId: "part2", anchorSeq: 1 }, returnedSegmentCount: 1, olderRowsSourceSeqEnd: 3,
+      },
+    }
+    return { maxSeq: 5, rows: [row(5)], timelinePage: {
+      olderCursor: { anchorId: "part1", anchorSeq: 5 }, returnedSegmentCount: 1, olderRowUpdates: [row(2)],
+    } }
+  })
+  assert.deepEqual(calls, [[undefined, undefined], ["part1", 5], ["part2", 1]])
+  assert.equal(result.cursor, 5)
+  assert.deepEqual(result.items.map(item => item.text), [2, 3, 4, 5].map(i => row(i).text))
+  assert.deepEqual((await read({ maxSeq: 6, rows: [row(2), row(3), row(4), row(5), row(6)] })).items,
+    [{ role: "user", text: row(6).text }])
+})
+
+test("older row updates without a cursor stay within the first page's snapshot", async () => {
+  const read = liveContext()
+  await read({ rows: [row(1)], maxSeq: 1 })
+  const result = await read({
+    maxSeq: 3, rows: [row(3)], timelinePage: {
+      olderCursor: null, olderRowsSourceSeqEnd: 1, olderRowUpdates: [row(2), row(4)],
+    },
+  })
+  assert.deepEqual(result.items.map(item => item.text), [row(2).text, row(3).text])
+  assert.deepEqual((await read({ maxSeq: 4, rows: [row(4)] })).items, [{ role: "user", text: row(4).text }])
+})
+
+test("a context clear stops even a call that started from an empty timeline", async () => {
+  const read = liveContext()
+  await read({ maxSeq: 0, rows: [], contextBoundarySeq: null })
+  await assert.rejects(read({ maxSeq: 2, rows: [row(2)], contextBoundarySeq: 1 }), { code: "contextCleared" })
+})
+
+test("partial catch-up fails without consuming updates when the page cursor repeats or the budget runs out", async () => {
+  const read = liveContext()
+  await read({ rows: [row(1)], maxSeq: 1 })
+  const repeated = { maxSeq: 3, rows: [row(3)], timelinePage: {
+    olderCursor: { anchorId: "again", anchorSeq: 3 }, returnedSegmentCount: 1,
+  } }
+  await assert.rejects(read(repeated), { code: "context" })
+  await assert.rejects(read({ maxSeq: 3, rows: [row(3)], timelinePage: {
+    olderCursor: null, olderRowsSourceSeqEnd: 2,
+  } }), { code: "context" })
+  const rows = Array.from({ length: MAX_ITEMS + 1 }, (_, i) => row(i + 2))
+  await assert.rejects(read({ maxSeq: rows.length + 1, rows }), { code: "context" })
+  const result = await read({ maxSeq: 3, rows: [row(2), row(3)] })
+  assert.deepEqual(result.items.map(item => item.text), [row(2).text, row(3).text])
 })

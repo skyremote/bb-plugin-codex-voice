@@ -32,6 +32,8 @@ export const errors = {
   unavailable: "This Codex version does not support the native voice connection.",
   limit: "Codex reported a voice usage limit. Try again when it resets.",
   context: "The conversation stopped syncing. Start a new call to refresh it.",
+  contextCleared: "The chat context was cleared. Start a new call to use the new context.",
+  transcriptIncomplete: "Some final words may be missing. Review the transcript before sending.",
   disconnected: "The voice connection ended. You can start another call.",
   expired: "This call has ended.",
   timeout: "The connection took too long. Check your connection and try again.",

@@ -1,5 +1,5 @@
 import type { BbPluginApi } from "@get-bb/plugin-sdk"
-import { asSpeech, checkThread, readContext } from "./context.ts"
+import { checkThread, ContextSync } from "./context.ts"
 import type { NativeEvents, VoiceLink } from "./native.ts"
 import {
   codeOf, LEASE_MS, MAX_CAPTION, MAX_LINES, VoiceError,
@@ -15,6 +15,7 @@ export type Snapshot = {
   sdp?: string
   error?: Problem
   captions: Caption[]
+  more?: boolean
   contextCount: number
   thinking: boolean
 }
@@ -65,7 +66,7 @@ export class Captions {
 class Call {
   readonly handle: Handle
   readonly providerId: ProviderId
-  private threads: Threads
+  private context?: ContextSync
   private link?: VoiceLink
   private done?: Promise<void>
   private phase: Phase = "connecting"
@@ -82,10 +83,9 @@ class Call {
   private endTime = Date.now() + LEASE_MS
   private deadline?: ReturnType<typeof setTimeout>
 
-  constructor(handle: Handle, providerId: ProviderId, threads: Threads) {
+  constructor(handle: Handle, providerId: ProviderId) {
     this.handle = handle
     this.providerId = providerId
-    this.threads = threads
   }
 
   get closed() { return this.phase === "closed" }
@@ -96,12 +96,15 @@ class Call {
     this.wake?.()
   }
 
-  async connect(offer: string, create: LinkFactory) {
+  async connect(offer: string, create: LinkFactory, threads: Threads, includeContext: boolean) {
     this.deadline = setTimeout(() => void this.stop("timeout"), 38_000)
     try {
       const { threadId } = this.handle
-      const initial = threadId === null ? { items: [], cursor: 0 } :
-        await readContext(this.threads, threadId, this.providerId)
+      if (threadId !== null) {
+        if (includeContext) this.context = new ContextSync(threads, threadId, this.providerId)
+        else checkThread(await threads.get({ threadId }), threadId, this.providerId)
+      }
+      const initial = await this.context?.read() ?? { items: [], cursor: 0 }
       if (this.closed) return
       this.cursor = initial.cursor
       this.contextCount = initial.items.length
@@ -123,7 +126,7 @@ class Call {
         thinking: active => { this.thinking = active; this.notify() },
         fail: error => void this.stop(error.code),
       })
-      await this.link.start(offer, asSpeech(initial.items), threadId === null, this.providerId)
+      await this.link.start(offer, initial.items, threadId === null, this.providerId, !!this.context)
     } catch (error) {
       await this.stop(codeOf(error, "codex"))
     }
@@ -135,22 +138,26 @@ class Call {
   }
 
   private async sync() {
-    const { threadId } = this.handle
-    if (threadId === null || this.syncing || this.phase !== "ready" || !this.link) return
+    if (!this.context || this.syncing || this.phase !== "ready" || !this.link) return
     this.syncing = true
     try {
+      let retryTarget = 0
       while (!this.closed && this.target > this.cursor) {
         const target = this.target
-        const update = await readContext(this.threads, threadId, this.providerId, this.cursor)
+        const update = await this.context.read()
         if (this.closed) return
-        for (const item of asSpeech(update.items)) {
+        if (update.cursor < retryTarget) throw new VoiceError("context")
+        for (const item of update.items) {
           if (this.closed) return
           await this.link.append(item)
           this.contextCount++
         }
-        // Snapshot can include several debounced events. Never replay a page.
-        this.cursor = Math.max(target, update.cursor)
+        this.cursor = update.cursor
         if (update.items.length) this.notify()
+        if (this.cursor < target) {
+          retryTarget = target
+          await new Promise(resolve => setTimeout(resolve, 100))
+        }
       }
     } catch (error) {
       void this.stop(codeOf(error, "context"))
@@ -172,11 +179,12 @@ class Call {
     }
     const current = this.revision
     const captions = this.captions.batch(current)
-    // Drain bursts larger than a single RPC without waiting for another turn.
-    if (this.captions.lines.length > captions.length) this.revision++
+    const more = this.captions.lines.length > captions.length
+    if (more) this.revision++
     return {
       phase: this.phase, revision: current, contextCount: this.contextCount,
       captions, thinking: this.thinking,
+      ...(more ? { more } : {}),
       ...(this.sdp ? { sdp: this.sdp } : {}), ...(this.error ? { error: this.error } : {}),
     }
   }
@@ -186,8 +194,13 @@ class Call {
     this.phase = "closed"
     this.error = error
     this.endTime = Date.now() + 15_000
+    if (error === "thread" || error === "contextCleared" || error === "expired" ||
+        (error && error !== "disconnected" && this.sdp)) {
+      this.captions.lines = []
+    }
     this.sdp = undefined
-    this.captions.lines = []
+    this.thinking = false
+    this.context = undefined
     clearTimeout(this.deadline)
     this.notify()
     this.done = this.link?.close().catch(() => {}) ?? Promise.resolve()
@@ -207,13 +220,13 @@ export class Calls {
     this.create = factory
   }
 
-  begin(handle: Handle, providerId: ProviderId, offer: string): { error?: Problem } {
+  begin(handle: Handle, providerId: ProviderId, offer: string, includeContext = true): { error?: Problem } {
     if (this.disposed || !validOffer(offer)) return { error: "realtime" }
     const existing = this.calls.get(handle.threadId)
     if (existing && !existing.closed) return { error: "busy" }
-    const call = new Call(handle, providerId, this.threads)
+    const call = new Call(handle, providerId)
     this.calls.set(handle.threadId, call)
-    void call.connect(offer, this.create)
+    void call.connect(offer, this.create, this.threads, includeContext)
     return {}
   }
 
@@ -230,9 +243,13 @@ export class Calls {
 
   async end(handle: Handle) {
     const call = this.find(handle)
-    if (!call) return
-    await call.stop()
-    if (this.find(handle) === call) this.calls.delete(handle.threadId)
+    if (!call) return null
+    const done = call.stop()
+    const last = await call.read(-1, false)
+    if (!last.more) void done.then(() => {
+      if (this.find(handle) === call) this.calls.delete(handle.threadId)
+    })
+    return last
   }
 
   events(thread: Parameters<typeof checkThread>[0], sequence: number) {
@@ -249,7 +266,10 @@ export class Calls {
 
   sweep(now = Date.now()) {
     for (const call of this.calls.values()) {
-      if (call.expires <= now) void this.end(call.handle)
+      if (call.expires <= now) {
+        void call.stop("expired")
+        this.calls.delete(call.handle.threadId)
+      }
     }
   }
 

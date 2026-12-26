@@ -34,14 +34,19 @@
 .bb-codex-voice button:active:enabled { transform: scale(.97); }
 .bb-codex-voice button:disabled { opacity: .53; cursor: default; }
 .bb-codex-voice button:focus-visible { outline: 2px solid var(--cv-focus); outline-offset: 2px; }
-.bb-codex-voice button.cv-start {
-  width: 100%; justify-content: start; gap: 9px; min-height: 35px;
-  padding: 5px 12px; border: 1px solid var(--cv-line); border-radius: 12px;
-  background: var(--card); box-shadow: var(--shadow-sm, none);
+.bb-codex-voice-action {
+  appearance: none;
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 32px; height: 32px; padding: 0; border: 0; border-radius: 8px;
+  color: var(--muted-foreground, currentColor); background: transparent;
+  cursor: pointer; touch-action: manipulation;
 }
-.bb-codex-voice .cv-start span { margin-left: auto; font-weight: 400; color: var(--muted-foreground); }
-.bb-codex-voice .cv-disclosure { padding: 4px 12px 0; overflow-wrap: anywhere; }
-.bb-codex-voice .cv-start svg { width: 17px; height: 17px; }
+.bb-codex-voice-action svg { width: 16px; height: 16px; }
+.bb-codex-voice-action:hover, .bb-codex-voice-action:focus-visible {
+  color: var(--foreground); background: var(--state-hover, color-mix(in srgb, currentColor 8%, transparent));
+}
+.bb-codex-voice-action:focus-visible { outline: 2px solid var(--ring, currentColor); outline-offset: -2px; }
+.bb-codex-voice-action:active { background: var(--state-active, color-mix(in srgb, currentColor 13%, transparent)); }
 .bb-codex-voice.cv-panel {
   background: var(--card); border: 1px solid var(--cv-line); border-radius: 14px;
   padding: 10px 12px; display: grid; gap: 9px; box-shadow: var(--shadow-sm, none);
@@ -90,7 +95,8 @@
 .bb-codex-voice button.cv-end { background: color-mix(in srgb, var(--destructive) 10%, transparent); }
 .bb-codex-voice button.cv-end:hover:enabled { background: color-mix(in srgb, var(--destructive) 17%, transparent); }
 @media (pointer:coarse), (max-width:540px) {
-  .bb-codex-voice button, .bb-codex-voice button.cv-start { min-height: 44px; }
+  .bb-codex-voice button { min-height: 44px; }
+  .bb-codex-voice-action { width: 36px; height: 36px; }
 }
 @container (max-width: 345px) {
   .bb-codex-voice .cv-name { gap: 5px; }
